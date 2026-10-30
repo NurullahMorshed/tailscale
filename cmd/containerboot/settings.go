@@ -149,7 +149,7 @@ func configFromEnv() (*settings, error) {
 		EgressProxiesCfgPath:                  os.Getenv("TS_EGRESS_PROXIES_CONFIG_PATH"),
 		IngressProxiesCfgPath:                 os.Getenv("TS_INGRESS_PROXIES_CONFIG_PATH"),
 		IngressDeferAdvertise:                 def.Bool(os.Getenv("TS_INGRESS_DEFER_ADVERTISE"), true),
-		IngressDrainTimeout:                   def.Duration(os.Getenv("TS_INGRESS_DRAIN_TIMEOUT"), 300*time.Second),
+		IngressDrainTimeout:                   def.Duration(os.Getenv("TS_INGRESS_DRAIN_TIMEOUT"), 0),
 		IngressResetHold:                      def.Duration(os.Getenv("TS_INGRESS_RESET_HOLD"), 2*time.Second),
 		PodUID:                                os.Getenv("POD_UID"),
 		BootCtxTimeout:                        def.Duration(os.Getenv("TS_BOOT_TIMEOUT"), 60*time.Second),

@@ -117,11 +117,12 @@
 //     tailscaled connects, as upstream does.
 //   - TS_INGRESS_DRAIN_TIMEOUT: fork-only, only meaningful together with
 //     TS_INGRESS_PROXIES_CONFIG_PATH. At shutdown, after the Tailscale
-//     Services have been unadvertised, wait this long at most (default 300s)
-//     for the TCP connections forwarded through this proxy to finish. Clients
-//     that pin their flows to a replica keep using it after it unadvertises.
-//     0 disables the wait. The Pod's terminationGracePeriodSeconds must
-//     cover it.
+//     Services have been unadvertised, wait this long at most for the TCP
+//     connections forwarded through this proxy to finish. Clients that pin
+//     their flows to a replica keep using it after it unadvertises. Unset or
+//     0 disables the wait, because the Pod's terminationGracePeriodSeconds
+//     must cover it plus about 30s: set it only together with a longer
+//     grace, or the kubelet kills tailscaled mid-drain.
 //   - TS_INGRESS_RESET_HOLD: fork-only, only meaningful together with
 //     TS_INGRESS_PROXIES_CONFIG_PATH. After the drain, answer every segment
 //     that tailnet clients still send on an established forwarded connection

@@ -1209,6 +1209,7 @@ func TestContainerBoot(t *testing.T) {
 					"KUBERNETES_SERVICE_PORT_HTTPS":        env.kube.Port,
 					"POD_IPS":                              "10.0.0.5",
 					"TS_USERSPACE":                         "false",
+					"TS_INGRESS_DRAIN_TIMEOUT":             "5m",
 				},
 				// tailscaled has already applied the config file's list.
 				Prefs: ipn.Prefs{AdvertiseServices: []string{"svc:a", "svc:b"}},
