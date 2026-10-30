@@ -375,22 +375,10 @@ func (n *nftablesRunner) ClampMSSToPMTU(tun string, addr netip.Addr) error {
 // chain on the hook would have accepted. Both directions are matched so the
 // remote peer's side of each forwarded connection is reset too.
 func (n *nftablesRunner) AddTCPResetRule(tun string) error {
-	polAccept := nftables.ChainPolicyAccept
 	for _, table := range n.getTables() {
-		filterTable, err := createTableIfNotExist(n.conn, table.Proto, "filter")
+		filterTable, chain, err := n.ensureResetChain(table.Proto)
 		if err != nil {
-			return fmt.Errorf("error ensuring filter table: %w", err)
-		}
-		chain, err := getOrCreateChain(n.conn, chainInfo{
-			table:         filterTable,
-			name:          "ts-reset",
-			chainType:     nftables.ChainTypeFilter,
-			chainHook:     nftables.ChainHookForward,
-			chainPriority: nftables.ChainPriorityFilter,
-			chainPolicy:   &polAccept,
-		})
-		if err != nil {
-			return fmt.Errorf("error ensuring ts-reset chain: %w", err)
+			return err
 		}
 		for _, ifaceKey := range []expr.MetaKey{expr.MetaKeyOIFNAME, expr.MetaKeyIIFNAME} {
 			n.conn.AddRule(&nftables.Rule{
@@ -415,6 +403,82 @@ func (n *nftablesRunner) AddTCPResetRule(tun string) error {
 		}
 	}
 	return n.conn.Flush()
+}
+
+// AddInboundTCPResetRule adds, to the same ts-reset base chain as
+// AddTCPResetRule, a rule that rejects with a TCP RST every TCP segment of an
+// established connection that arrives on tun to be forwarded. Only the tailnet
+// client's direction is matched: if the backend's segments were reset too, the
+// backend's data, which usually comes first, would trigger the reset towards
+// the backend only and leave the client hanging. In the forward hook the
+// destination has already been DNATed, so the rule matches on the interface
+// rather than on any Tailscale Service IP.
+func (n *nftablesRunner) AddInboundTCPResetRule(tun string) error {
+	for _, table := range n.getTables() {
+		filterTable, chain, err := n.ensureResetChain(table.Proto)
+		if err != nil {
+			return err
+		}
+		n.conn.AddRule(&nftables.Rule{
+			Table: filterTable,
+			Chain: chain,
+			Exprs: []expr.Any{
+				&expr.Meta{Key: expr.MetaKeyIIFNAME, Register: 1},
+				&expr.Cmp{
+					Op:       expr.CmpOpEq,
+					Register: 1,
+					Data:     []byte(tun),
+				},
+				&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
+				&expr.Cmp{
+					Op:       expr.CmpOpEq,
+					Register: 1,
+					Data:     []byte{unix.IPPROTO_TCP},
+				},
+				&expr.Ct{
+					Register: 1,
+					Key:      expr.CtKeySTATE,
+				},
+				&expr.Bitwise{
+					SourceRegister: 1,
+					DestRegister:   1,
+					Len:            4,
+					Mask:           nativeUint32(expr.CtStateBitESTABLISHED),
+					Xor:            nativeUint32(0),
+				},
+				&expr.Cmp{
+					Op:       expr.CmpOpNeq,
+					Register: 1,
+					Data:     []byte{0, 0, 0, 0},
+				},
+				&expr.Reject{Type: unix.NFT_REJECT_TCP_RST},
+			},
+		})
+	}
+	return n.conn.Flush()
+}
+
+// ensureResetChain ensures the filter table of the given family and, in it,
+// the ts-reset base chain on the forward hook that AddTCPResetRule and
+// AddInboundTCPResetRule add their rules to.
+func (n *nftablesRunner) ensureResetChain(family nftables.TableFamily) (*nftables.Table, *nftables.Chain, error) {
+	polAccept := nftables.ChainPolicyAccept
+	filterTable, err := createTableIfNotExist(n.conn, family, "filter")
+	if err != nil {
+		return nil, nil, fmt.Errorf("error ensuring filter table: %w", err)
+	}
+	chain, err := getOrCreateChain(n.conn, chainInfo{
+		table:         filterTable,
+		name:          "ts-reset",
+		chainType:     nftables.ChainTypeFilter,
+		chainHook:     nftables.ChainHookForward,
+		chainPriority: nftables.ChainPriorityFilter,
+		chainPolicy:   &polAccept,
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("error ensuring ts-reset chain: %w", err)
+	}
+	return filterTable, chain, nil
 }
 
 // deleteTableIfExists deletes a nftables table via connection c if it exists
@@ -668,6 +732,15 @@ type NetfilterRunner interface {
 	// the client's retransmission timer expires. The rules are only ever
 	// added to a Pod that is about to exit, so there is no matching Del.
 	AddTCPResetRule(tun string) error
+
+	// AddInboundTCPResetRule adds rules that answer every TCP segment of an
+	// established connection arriving on the given tun interface to be
+	// forwarded with a TCP RST, for each IP family. Only the direction from
+	// the tun is matched, so the tailnet client is the side that gets reset.
+	// The Kubernetes operator's ingress proxies call it once, at shutdown,
+	// for clients that keep using this replica after it stopped advertising
+	// its Services. As with AddTCPResetRule there is no matching Del.
+	AddInboundTCPResetRule(tun string) error
 
 	// AddMagicsockPortRule adds a rule to the ts-input chain to accept
 	// incoming traffic on the specified port, to allow magicsock to

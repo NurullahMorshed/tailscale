@@ -6,14 +6,18 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"tailscale.com/ipn"
 	"tailscale.com/kube/ingressservices"
@@ -510,4 +514,193 @@ func makeWantService(tsIP, clusterIP string) struct {
 		TailscaleServiceIP: netip.MustParseAddr(tsIP),
 		ClusterIP:          netip.MustParseAddr(clusterIP),
 	}
+}
+
+const (
+	// ctFwdEstablished is a client connection to svc:a forwarded to its
+	// ClusterIP 10.96.0.10.
+	ctFwdEstablished = "ipv4     2 tcp      6 431999 ESTABLISHED src=100.105.185.110 dst=100.64.1.1 sport=40000 dport=80 src=10.96.0.10 dst=100.105.185.110 sport=80 dport=40000 [ASSURED] mark=0 zone=0 use=2"
+	// ctFwdTimeWait is a finished connection to the same ClusterIP.
+	ctFwdTimeWait = "ipv4     2 tcp      6 98 TIME_WAIT src=100.105.185.110 dst=100.64.1.1 sport=40001 dport=80 src=10.96.0.10 dst=100.105.185.110 sport=80 dport=40001 [ASSURED] mark=0 zone=0 use=2"
+	// ctOther is an established connection that does not involve a ClusterIP.
+	ctOther = "ipv4     2 tcp      6 431999 ESTABLISHED src=10.0.0.5 dst=10.233.0.1 sport=50000 dport=443 src=10.233.0.1 dst=10.0.0.5 sport=443 dport=50000 [ASSURED] mark=0 zone=0 use=2"
+	// ctFwdUDP is a UDP flow to the ClusterIP.
+	ctFwdUDP = "ipv4     2 udp      17 29 src=100.105.185.110 dst=100.64.1.1 sport=40002 dport=53 src=10.96.0.10 dst=100.105.185.110 sport=53 dport=40002 mark=0 zone=0 use=2"
+	// ctFwdEstablished6 is a client connection forwarded to the IPv6
+	// ClusterIP fd00::a, printed uncompressed as the kernel does.
+	ctFwdEstablished6 = "ipv6     10 tcp      6 431999 ESTABLISHED src=fd7a:115c:a1e0:0000:0000:0000:0000:0001 dst=fd7a:115c:a1e0:0000:0000:0000:0000:0002 sport=40000 dport=80 src=fd00:0000:0000:0000:0000:0000:0000:000a dst=fd7a:115c:a1e0:0000:0000:0000:0000:0001 sport=80 dport=40000 [ASSURED] mark=0 zone=0 use=2"
+	// ctOther6 is an IPv6 connection that does not involve a ClusterIP.
+	ctOther6 = "ipv6     10 tcp      6 431999 ESTABLISHED src=fd00:0000:0000:0000:0000:0000:0000:0001 dst=fd00:0000:0000:0000:0000:0000:0000:0002 sport=40000 dport=80 src=fd00:0000:0000:0000:0000:0000:0000:0002 dst=fd00:0000:0000:0000:0000:0000:0000:0001 sport=80 dport=40000 [ASSURED] mark=0 zone=0 use=2"
+)
+
+func writeConntrack(t *testing.T, path string, lines ...string) {
+	t.Helper()
+	content := strings.Join(lines, "\n")
+	if len(lines) > 0 {
+		content += "\n"
+	}
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func newDrainTestProxy(t *testing.T, cfgs *ingressservices.Configs) *ingressProxy {
+	t.Helper()
+	p := &ingressProxy{
+		conntrackPath: filepath.Join(t.TempDir(), "nf_conntrack"),
+		drainPoll:     time.Millisecond,
+	}
+	p.configured.Store(cfgs)
+	return p
+}
+
+// captureLog redirects the standard logger for the rest of the test.
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	return &buf
+}
+
+func TestForwardedConnections(t *testing.T) {
+	v4 := &ingressservices.Configs{"svc:a": makeServiceConfig("100.64.1.1", "10.96.0.10", "", "")}
+	dual := &ingressservices.Configs{"svc:a": makeServiceConfig("100.64.1.1", "10.96.0.10", "fd7a:115c:a1e0::2", "fd00::a")}
+	tests := []struct {
+		name  string
+		cfgs  *ingressservices.Configs
+		lines []string
+		want  int
+	}{
+		{
+			name: "empty_table",
+			cfgs: v4,
+			want: 0,
+		},
+		{
+			name:  "counts_established_tcp_to_cluster_ip_only",
+			cfgs:  v4,
+			lines: []string{ctFwdEstablished, ctFwdEstablished, ctFwdTimeWait, ctOther, ctFwdUDP, ctFwdEstablished6, ctOther6},
+			want:  2,
+		},
+		{
+			name:  "ipv6_cluster_ip",
+			cfgs:  dual,
+			lines: []string{ctFwdEstablished, ctFwdEstablished6, ctOther6},
+			want:  2,
+		},
+		{
+			name:  "nothing_configured",
+			cfgs:  nil,
+			lines: []string{ctFwdEstablished},
+			want:  0,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := newDrainTestProxy(t, tt.cfgs)
+			writeConntrack(t, p.conntrackPath, tt.lines...)
+			got, err := p.forwardedConnections()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tt.want {
+				t.Errorf("forwardedConnections() = %d, want %d", got, tt.want)
+			}
+		})
+	}
+
+	t.Run("missing_table", func(t *testing.T) {
+		p := newDrainTestProxy(t, v4)
+		if _, err := p.forwardedConnections(); err == nil {
+			t.Error("forwardedConnections() with no conntrack table: want error, got nil")
+		}
+	})
+}
+
+func TestDrain(t *testing.T) {
+	cfgs := &ingressservices.Configs{"svc:a": makeServiceConfig("100.64.1.1", "10.96.0.10", "", "")}
+
+	t.Run("reaches_zero", func(t *testing.T) {
+		logs := captureLog(t)
+		p := newDrainTestProxy(t, cfgs)
+		p.drainPoll = 20 * time.Millisecond
+		p.drainTimeout = 10 * time.Second
+		writeConntrack(t, p.conntrackPath, ctFwdEstablished, ctFwdEstablished, ctOther)
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			os.WriteFile(p.conntrackPath, []byte(ctFwdTimeWait+"\n"+ctOther+"\n"), 0644)
+		}()
+		start := time.Now()
+		p.drain(context.Background())
+		if d := time.Since(start); d > 5*time.Second {
+			t.Errorf("drain took %v, want it to return once the connections are gone", d)
+		}
+		out := logs.String()
+		for _, want := range []string{
+			"ingress proxy: draining 2 forwarded connections (timeout 10s)",
+			"ingress proxy: drained",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("log %q missing from output:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("times_out", func(t *testing.T) {
+		logs := captureLog(t)
+		p := newDrainTestProxy(t, cfgs)
+		p.drainTimeout = 50 * time.Millisecond
+		writeConntrack(t, p.conntrackPath, ctFwdEstablished)
+		p.drain(context.Background())
+		out := logs.String()
+		if want := "ingress proxy: drain timed out with 1 forwarded connections left"; !strings.Contains(out, want) {
+			t.Errorf("log %q missing from output:\n%s", want, out)
+		}
+		if strings.Contains(out, "ingress proxy: drained") {
+			t.Errorf("drain reported drained after timing out:\n%s", out)
+		}
+	})
+
+	t.Run("disabled", func(t *testing.T) {
+		logs := captureLog(t)
+		p := newDrainTestProxy(t, cfgs)
+		writeConntrack(t, p.conntrackPath, ctFwdEstablished)
+		p.drain(context.Background()) // drainTimeout 0; would block forever otherwise
+		if out := logs.String(); out != "" {
+			t.Errorf("drain with a 0 timeout logged:\n%s", out)
+		}
+	})
+
+	t.Run("nothing_configured", func(t *testing.T) {
+		logs := captureLog(t)
+		p := newDrainTestProxy(t, nil)
+		p.drainTimeout = time.Hour
+		p.drain(context.Background())
+		if out := logs.String(); out != "" {
+			t.Errorf("drain with nothing configured logged:\n%s", out)
+		}
+	})
+}
+
+func TestResetForwardedConnections_Ingress(t *testing.T) {
+	t.Run("resets", func(t *testing.T) {
+		nfr := linuxfw.NewFakeNetfilterRunner()
+		p := &ingressProxy{nfr: nfr, resetHold: time.Millisecond}
+		p.resetForwardedConnections()
+		if got, want := nfr.GetInboundTCPResetTuns(), []string{"tailscale0"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("AddInboundTCPResetRule called with %v, want %v", got, want)
+		}
+		if got := nfr.GetTCPResetTuns(); len(got) != 0 {
+			t.Errorf("AddTCPResetRule called with %v, want no calls", got)
+		}
+	})
+	t.Run("zero_hold_skips", func(t *testing.T) {
+		nfr := linuxfw.NewFakeNetfilterRunner()
+		p := &ingressProxy{nfr: nfr}
+		p.resetForwardedConnections()
+		if got := nfr.GetInboundTCPResetTuns(); len(got) != 0 {
+			t.Errorf("AddInboundTCPResetRule called with %v, want no calls", got)
+		}
+	})
 }

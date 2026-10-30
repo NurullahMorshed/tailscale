@@ -6,6 +6,8 @@
 package main
 
 import (
+	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -15,6 +17,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -78,6 +81,19 @@ type ingressProxy struct {
 	// advertiseMu serialises reconcileAdvertisement, which is called from
 	// the sync loop and from the tailscaled config watcher.
 	advertiseMu sync.Mutex
+
+	// drainTimeout is how long shutdown waits, after unadvertising, for the
+	// connections forwarded through this Pod to finish. 0 disables the wait.
+	drainTimeout time.Duration
+	// drainPoll is how often drain re-counts the forwarded connections.
+	drainPoll time.Duration
+	// resetHold is how long shutdown keeps the Pod alive after making the
+	// remaining forwarded connections reset, so that their clients receive
+	// the RST. 0 disables the reset.
+	resetHold time.Duration
+	// conntrackPath is the conntrack table that forwarded connections are
+	// counted in.
+	conntrackPath string
 }
 
 // run starts the ingress proxy and ensures that firewall rules are set on start
@@ -230,6 +246,114 @@ func (p *ingressProxy) markShuttingDown() {
 	p.shuttingDown.Store(true)
 	p.advertiseMu.Lock()
 	p.advertiseMu.Unlock()
+}
+
+// forwardedConnections returns the number of established TCP connections in
+// the conntrack table that this proxy forwards to one of the configured
+// Kubernetes Service ClusterIPs. A forwarded connection's reply tuple has the
+// ClusterIP as its source, so any src= or dst= field with a ClusterIP counts.
+func (p *ingressProxy) forwardedConnections() (int, error) {
+	clusterIPs := make(map[netip.Addr]bool)
+	if cfgs := p.configured.Load(); cfgs != nil {
+		for _, cfg := range *cfgs {
+			if cfg.IPv4Mapping != nil {
+				clusterIPs[cfg.IPv4Mapping.ClusterIP] = true
+			}
+			if cfg.IPv6Mapping != nil {
+				clusterIPs[cfg.IPv6Mapping.ClusterIP] = true
+			}
+		}
+	}
+	if len(clusterIPs) == 0 {
+		return 0, nil
+	}
+	f, err := os.Open(p.conntrackPath)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	n := 0
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		// ipv4 2 tcp 6 431999 ESTABLISHED src=... dst=... sport=... dport=... src=... dst=... ...
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 6 || fields[2] != "tcp" || fields[5] != "ESTABLISHED" {
+			continue
+		}
+		for _, field := range fields[6:] {
+			k, v, ok := strings.Cut(field, "=")
+			if !ok || (k != "src" && k != "dst") {
+				continue
+			}
+			// The kernel prints IPv6 addresses uncompressed, which
+			// ParseAddr accepts.
+			if a, err := netip.ParseAddr(v); err == nil && clusterIPs[a.Unmap()] {
+				n++
+				break
+			}
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// drain waits, for at most drainTimeout, until no established connection is
+// forwarded through this Pod any more. It runs at shutdown, after the Services
+// have been unadvertised: clients that pin their flows to this replica keep
+// sending their open connections to it, and those connections still work
+// here, so they are given the chance to finish before the Pod goes away.
+func (p *ingressProxy) drain(ctx context.Context) {
+	if p.drainTimeout == 0 {
+		return
+	}
+	if cfgs := p.configured.Load(); cfgs == nil || len(*cfgs) == 0 {
+		return
+	}
+	n, err := p.forwardedConnections()
+	if err != nil {
+		log.Printf("ingress proxy: error counting forwarded connections, not draining: %v", err)
+		return
+	}
+	log.Printf("ingress proxy: draining %d forwarded connections (timeout %s)", n, p.drainTimeout)
+	ctx, cancel := context.WithTimeout(ctx, p.drainTimeout)
+	defer cancel()
+	poll := cmp.Or(p.drainPoll, time.Second)
+	ticker := time.NewTicker(poll)
+	defer ticker.Stop()
+	for n > 0 {
+		select {
+		case <-ctx.Done():
+			log.Printf("ingress proxy: drain timed out with %d forwarded connections left", n)
+			return
+		case <-ticker.C:
+		}
+		if n, err = p.forwardedConnections(); err != nil {
+			log.Printf("ingress proxy: error counting forwarded connections, stopping drain: %v", err)
+			return
+		}
+	}
+	log.Printf("ingress proxy: drained")
+}
+
+// resetForwardedConnections makes the kernel answer every TCP segment that a
+// tailnet client still sends on an established connection through this Pod
+// with a RST, then holds for resetHold so that clients which are mid-request
+// or retransmitting receive it before the Pod's network namespace goes away.
+// Without it such a client's connection hangs until its own timeout. Only the
+// client's direction is reset; see linuxfw.NetfilterRunner.AddInboundTCPResetRule.
+// The rule is never removed: the Pod is exiting.
+func (p *ingressProxy) resetForwardedConnections() {
+	if p.resetHold == 0 || p.nfr == nil {
+		return
+	}
+	log.Printf("ingress proxy: resetting established TCP connections forwarded from %s (hold %s)", tailscaleTunInterface, p.resetHold)
+	if err := p.nfr.AddInboundTCPResetRule(tailscaleTunInterface); err != nil {
+		log.Printf("ingress proxy: error adding TCP reset rule, in-flight connections will time out on the client side instead: %v", err)
+		return
+	}
+	time.Sleep(p.resetHold)
 }
 
 // getConfigs returns the desired ingress service configuration from the mounted
@@ -433,6 +557,12 @@ type ingressProxyOpts struct {
 	deferAdvertise    bool
 	lc                prefsClient // never nil if deferAdvertise is set
 	tailscaledCfgPath string      // never empty if deferAdvertise is set
+	// drainTimeout, resetHold and conntrackPath control what happens to the
+	// connections forwarded through this Pod at shutdown, see
+	// ingressProxy.drain and ingressProxy.resetForwardedConnections.
+	drainTimeout  time.Duration
+	resetHold     time.Duration
+	conntrackPath string // defaults to /proc/net/nf_conntrack
 }
 
 // configure sets the ingress proxy's configuration. It is called once on start
@@ -447,6 +577,16 @@ func (p *ingressProxy) configure(opts ingressProxyOpts) {
 	p.deferAdvertise = opts.deferAdvertise
 	p.lc = opts.lc
 	p.tailscaledCfgPath = opts.tailscaledCfgPath
+	p.drainTimeout = opts.drainTimeout
+	p.drainPoll = time.Second
+	p.resetHold = opts.resetHold
+	p.conntrackPath = cmp.Or(opts.conntrackPath, "/proc/net/nf_conntrack")
+	if d, err := time.ParseDuration(testSleepDuration); err == nil && d > 0 {
+		p.drainPoll = d
+		if p.resetHold > 0 {
+			p.resetHold = d
+		}
+	}
 }
 
 func ingressServicesStatusIsEqual(st, st1 *ingressservices.Configs) bool {

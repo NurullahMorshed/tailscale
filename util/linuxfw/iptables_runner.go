@@ -364,6 +364,23 @@ func (i *iptablesRunner) AddTCPResetRule(tun string) error {
 	return nil
 }
 
+// AddInboundTCPResetRule inserts, at the head of filter/FORWARD of each IP
+// family, a rule that rejects with a TCP RST every TCP segment of an
+// established connection arriving on tun to be forwarded. Only the tailnet
+// client's direction is matched: a rule for the backend's direction too would
+// reset only the backend, whose data usually comes first, and leave the client
+// hanging. The destination is already DNATed in FORWARD, so the rule matches on
+// the interface rather than on any Tailscale Service IP.
+func (i *iptablesRunner) AddInboundTCPResetRule(tun string) error {
+	args := []string{"-i", tun, "-p", "tcp", "-m", "conntrack", "--ctstate", "ESTABLISHED", "-j", "REJECT", "--reject-with", "tcp-reset"}
+	for _, ipt := range i.getTables() {
+		if err := ipt.Insert("filter", "FORWARD", 1, args...); err != nil {
+			return fmt.Errorf("adding %v in filter/FORWARD: %w", args, err)
+		}
+	}
+	return nil
+}
+
 // addBase6 adds some basic IPv6 processing rules to be
 // supplemented by later calls to other helpers.
 func (i *iptablesRunner) addBase6(tunname string) error {

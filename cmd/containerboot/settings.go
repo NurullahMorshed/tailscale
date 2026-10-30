@@ -86,6 +86,14 @@ type settings struct {
 	// back the advertisement of the Tailscale Services listed in the
 	// tailscaled config file until the DNAT rules for them are installed.
 	IngressDeferAdvertise bool
+	// IngressDrainTimeout, if this is an ingress ProxyGroup proxy, is how
+	// long shutdown waits for forwarded connections to finish after the
+	// Services are unadvertised. 0 disables the wait.
+	IngressDrainTimeout time.Duration
+	// IngressResetHold, if this is an ingress ProxyGroup proxy, is how long
+	// shutdown holds the Pod after making the remaining forwarded
+	// connections reset. 0 disables the reset.
+	IngressResetHold time.Duration
 	// CertShareMode is set for Kubernetes Pods running cert share mode.
 	// Possible values are empty (containerboot doesn't run any certs
 	// logic),  'ro' (for Pods that shold never attempt to issue/renew
@@ -141,6 +149,8 @@ func configFromEnv() (*settings, error) {
 		EgressProxiesCfgPath:                  os.Getenv("TS_EGRESS_PROXIES_CONFIG_PATH"),
 		IngressProxiesCfgPath:                 os.Getenv("TS_INGRESS_PROXIES_CONFIG_PATH"),
 		IngressDeferAdvertise:                 def.Bool(os.Getenv("TS_INGRESS_DEFER_ADVERTISE"), true),
+		IngressDrainTimeout:                   def.Duration(os.Getenv("TS_INGRESS_DRAIN_TIMEOUT"), 300*time.Second),
+		IngressResetHold:                      def.Duration(os.Getenv("TS_INGRESS_RESET_HOLD"), 2*time.Second),
 		PodUID:                                os.Getenv("POD_UID"),
 		BootCtxTimeout:                        def.Duration(os.Getenv("TS_BOOT_TIMEOUT"), 60*time.Second),
 	}
@@ -362,6 +372,17 @@ func (s *settings) validate() error {
 	if v := os.Getenv("TS_BOOT_TIMEOUT"); v != "" {
 		if _, err := time.ParseDuration(v); err != nil {
 			return fmt.Errorf("error parsing TS_BOOT_TIMEOUT value %q: %w", v, err)
+		}
+	}
+	for _, k := range []string{"TS_INGRESS_DRAIN_TIMEOUT", "TS_INGRESS_RESET_HOLD"} {
+		if v := os.Getenv(k); v != "" {
+			d, err := time.ParseDuration(v)
+			if err != nil {
+				return fmt.Errorf("error parsing %s value %q: %w", k, v, err)
+			}
+			if d < 0 {
+				return fmt.Errorf("%s value %q must not be negative", k, v)
+			}
 		}
 	}
 	return nil

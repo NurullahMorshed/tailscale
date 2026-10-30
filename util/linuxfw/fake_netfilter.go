@@ -23,6 +23,8 @@ type FakeNetfilterRunner struct {
 	clampedAddrs []netip.Addr
 	// tcpResetTuns tracks interfaces passed to AddTCPResetRule.
 	tcpResetTuns []string
+	// inboundTCPResetTuns tracks interfaces passed to AddInboundTCPResetRule.
+	inboundTCPResetTuns []string
 }
 
 // NewFakeNetfilterRunner creates a new FakeNetfilterRunner.
@@ -118,4 +120,14 @@ func (f *FakeNetfilterRunner) AddTCPResetRule(tun string) error {
 // GetTCPResetTuns returns the interfaces passed to AddTCPResetRule.
 func (f *FakeNetfilterRunner) GetTCPResetTuns() []string {
 	return f.tcpResetTuns
+}
+
+func (f *FakeNetfilterRunner) AddInboundTCPResetRule(tun string) error {
+	f.inboundTCPResetTuns = append(f.inboundTCPResetTuns, tun)
+	return nil
+}
+
+// GetInboundTCPResetTuns returns the interfaces passed to AddInboundTCPResetRule.
+func (f *FakeNetfilterRunner) GetInboundTCPResetTuns() []string {
+	return f.inboundTCPResetTuns
 }

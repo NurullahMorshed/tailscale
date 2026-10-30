@@ -1192,7 +1192,15 @@ func TestContainerBoot(t *testing.T) {
 			// An ingress ProxyGroup proxy: tailscaled's config file advertises
 			// svc:a and svc:b, the ingress config has a DNAT rule for svc:a
 			// only. The advertisement is withheld until the rule is installed,
-			// then trimmed to svc:a, and dropped again at shutdown.
+			// then trimmed to svc:a, and dropped again at shutdown. Shutdown
+			// then drains the forwarded connections (there are none in the
+			// empty conntrack table) and resets whatever is left.
+			if err := os.MkdirAll(filepath.Join(env.d, "proc/net"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(env.d, "proc/net/nf_conntrack"), nil, 0644); err != nil {
+				t.Fatal(err)
+			}
 			return testCase{
 				Env: map[string]string{
 					"TS_EXPERIMENTAL_VERSIONED_CONFIG_DIR": filepath.Join(env.d, "etc/tailscaled-ingress/"),
@@ -1252,7 +1260,13 @@ func TestContainerBoot(t *testing.T) {
 							"device_id":                      "myID",
 							"device_ips":                     `["100.64.0.1"]`,
 						},
-						WantLog:      "Sending SIGTERM to tailscaled",
+						WantLogs: []string{
+							"unadvertising services: [svc:a]",
+							"ingress proxy: draining 0 forwarded connections (timeout 5m0s)",
+							"ingress proxy: drained",
+							"ingress proxy: resetting established TCP connections forwarded from tailscale0 (hold 1ms)",
+							"Sending SIGTERM to tailscaled",
+						},
 						WantExitCode: new(0),
 					},
 				},

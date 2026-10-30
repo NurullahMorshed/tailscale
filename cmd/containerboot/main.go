@@ -115,6 +115,18 @@
 //     installed, and a config reload that re-adds them is trimmed back to the
 //     Services that have rules. Set to false to advertise as soon as
 //     tailscaled connects, as upstream does.
+//   - TS_INGRESS_DRAIN_TIMEOUT: fork-only, only meaningful together with
+//     TS_INGRESS_PROXIES_CONFIG_PATH. At shutdown, after the Tailscale
+//     Services have been unadvertised, wait this long at most (default 300s)
+//     for the TCP connections forwarded through this proxy to finish. Clients
+//     that pin their flows to a replica keep using it after it unadvertises.
+//     0 disables the wait. The Pod's terminationGracePeriodSeconds must
+//     cover it.
+//   - TS_INGRESS_RESET_HOLD: fork-only, only meaningful together with
+//     TS_INGRESS_PROXIES_CONFIG_PATH. After the drain, answer every segment
+//     that tailnet clients still send on an established forwarded connection
+//     with a TCP RST, and keep the Pod alive this long (default 2s) so that
+//     they receive it and reconnect elsewhere. 0 disables the reset.
 //
 // When running on Kubernetes, containerboot defaults to storing state in the
 // "tailscale" kube secret. To store state on local disk instead, set
@@ -495,8 +507,14 @@ func run() error {
 		// The default termination grace period for a Pod is 30s. We wait 25s at
 		// most so that we still reserve some of that budget for tailscaled
 		// to receive and react to a SIGTERM before the SIGKILL that k8s
-		// will send at the end of the grace period.
-		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		// will send at the end of the grace period. An ingress ProxyGroup
+		// proxy additionally drains and resets the connections it forwards,
+		// and its grace period has to be raised to cover that.
+		timeout := 25 * time.Second
+		if cfg.IngressProxiesCfgPath != "" {
+			timeout += cfg.IngressDrainTimeout + cfg.IngressResetHold
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 
 		if cfg.IngressProxiesCfgPath != "" {
@@ -508,6 +526,15 @@ func run() error {
 		// we are shutting down, we always want to unadvertise here
 		if err := services.EnsureServicesNotAdvertised(ctx, client, log.Printf); err != nil {
 			log.Printf("Error ensuring services are not advertised: %v", err)
+		}
+
+		if cfg.IngressProxiesCfgPath != "" {
+			// Clients that pin their flows to this replica keep sending
+			// open connections here after the unadvertisement; let them
+			// finish, then reset the stragglers so their clients reconnect
+			// to another replica at once instead of hanging.
+			ip.drain(ctx)
+			ip.resetForwardedConnections()
 		}
 
 		if hasKubeStateStore(cfg) {
@@ -560,6 +587,9 @@ func run() error {
 			deferAdvertise:    cfg.IngressDeferAdvertise && cfg.TailscaledConfigFilePath != "",
 			lc:                client,
 			tailscaledCfgPath: cfg.TailscaledConfigFilePath,
+			drainTimeout:      cfg.IngressDrainTimeout,
+			resetHold:         cfg.IngressResetHold,
+			conntrackPath:     filepath.Join(cfg.Root, "proc/net/nf_conntrack"),
 		})
 		if err := ip.reconcileAdvertisement(bootCtx); err != nil {
 			return fmt.Errorf("ingress proxy: error withholding Tailscale Service advertisement: %w", err)

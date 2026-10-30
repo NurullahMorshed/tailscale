@@ -1520,3 +1520,66 @@ func TestNFTAddTCPResetRule(t *testing.T) {
 		}
 	}
 }
+
+func TestNFTAddInboundTCPResetRule(t *testing.T) {
+	conn := newSysConn(t)
+	runner := newFakeNftablesRunnerWithConn(t, conn, true)
+	if err := runner.AddInboundTCPResetRule("testTunn"); err != nil {
+		t.Fatalf("AddInboundTCPResetRule() failed: %v", err)
+	}
+	for _, fam := range []nftables.TableFamily{nftables.TableFamilyIPv4, nftables.TableFamilyIPv6} {
+		chains, err := conn.ListChainsOfTableFamily(fam)
+		if err != nil {
+			t.Fatalf("ListChainsOfTableFamily(%v) failed: %v", fam, err)
+		}
+		var chain *nftables.Chain
+		for _, c := range chains {
+			if c.Name == "ts-reset" {
+				chain = c
+				break
+			}
+		}
+		if chain == nil {
+			t.Fatalf("family %v: ts-reset chain not found", fam)
+		}
+		if chain.Hooknum == nil || *chain.Hooknum != *nftables.ChainHookForward {
+			t.Errorf("family %v: ts-reset chain is not on the forward hook", fam)
+		}
+		rules, err := conn.GetRules(chain.Table, chain)
+		if err != nil {
+			t.Fatalf("GetRules() failed: %v", err)
+		}
+		if len(rules) != 1 {
+			t.Fatalf("family %v: got %d rules in ts-reset, want 1", fam, len(rules))
+		}
+		var iif, oif, ctState, rejects bool
+		for _, e := range rules[0].Exprs {
+			switch e := e.(type) {
+			case *expr.Meta:
+				switch e.Key {
+				case expr.MetaKeyIIFNAME:
+					iif = true
+				case expr.MetaKeyOIFNAME:
+					oif = true
+				}
+			case *expr.Ct:
+				if e.Key == expr.CtKeySTATE {
+					ctState = true
+				}
+			case *expr.Reject:
+				if e.Type == unix.NFT_REJECT_TCP_RST {
+					rejects = true
+				}
+			}
+		}
+		if !iif || oif {
+			t.Errorf("family %v: rule %v should match the input interface only", fam, rules[0].Exprs)
+		}
+		if !ctState {
+			t.Errorf("family %v: rule %v does not match on conntrack state", fam, rules[0].Exprs)
+		}
+		if !rejects {
+			t.Errorf("family %v: rule %v does not reject with tcp reset", fam, rules[0].Exprs)
+		}
+	}
+}
