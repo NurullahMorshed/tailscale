@@ -163,6 +163,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"tailscale.com/client/local"
+	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/health"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
@@ -496,6 +497,13 @@ func run() error {
 		}
 	}
 
+	if cfg.IngressProxiesCfgPath != "" && os.Getenv("TS_SERVICE_IP_STICKY") == "" {
+		// An ingress proxy drains on shutdown: clients that pin their flows
+		// to it keep sending them after it stops advertising its Services.
+		// Keep accepting that traffic until tailscaled exits (fork-only,
+		// ipnlocal/vipflow.go).
+		os.Setenv("TS_SERVICE_IP_STICKY", "1")
+	}
 	client, daemonProcess, err := startTailscaled(bootCtx, cfg)
 	if err != nil {
 		return fmt.Errorf("failed to bring up tailscale: %w", err)
@@ -522,6 +530,14 @@ func run() error {
 			// From here on nothing must re-advertise the Services behind
 			// the unadvertisement below.
 			ip.markShuttingDown()
+			// Tell clients first: those running VIP flow pinning stop
+			// sending this replica new connections, including when it is
+			// not the primary, and keep the ones it already carries.
+			if err := setVIPDraining(ctx, client); err != nil {
+				log.Printf("ingress proxy: error marking this replica as draining, clients may still open connections to it: %v", err)
+			} else {
+				log.Printf("ingress proxy: marked this replica as draining")
+			}
 		}
 
 		// we are shutting down, we always want to unadvertise here
@@ -1377,4 +1393,22 @@ func serviceIPsFromNetMap(nm netmapState, fqdn dnsname.FQDN) []netip.Prefix {
 	}
 
 	return prefixes
+}
+
+// setVIPDraining marks this node as a draining Tailscale Service host through
+// the fork's vip-draining LocalAPI endpoint (ipn/localapi/debug.go).
+func setVIPDraining(ctx context.Context, lc *local.Client) error {
+	req, err := http.NewRequestWithContext(ctx, "POST", "http://"+apitype.LocalAPIHost+"/localapi/v0/vip-draining?draining=true", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := lc.DoLocalRequest(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("vip-draining: %s", resp.Status)
+	}
+	return nil
 }

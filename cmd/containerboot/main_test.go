@@ -1249,6 +1249,7 @@ func TestContainerBoot(t *testing.T) {
 							"device_ips":                     `["100.64.0.1"]`,
 						},
 						WantLogs: []string{
+							"ingress proxy: marked this replica as draining",
 							"unadvertising services: [svc:a]",
 						},
 						WantAdvertised: new([]string(nil)),
@@ -1262,6 +1263,7 @@ func TestContainerBoot(t *testing.T) {
 							"device_ips":                     `["100.64.0.1"]`,
 						},
 						WantLogs: []string{
+							"ingress proxy: marked this replica as draining",
 							"unadvertising services: [svc:a]",
 							"ingress proxy: draining 0 forwarded connections (timeout 5m0s)",
 							"ingress proxy: drained",
@@ -1634,6 +1636,8 @@ type localAPI struct {
 	// /prefs applies its edits to it and records them in editPrefs.
 	prefs     ipn.Prefs
 	editPrefs []*ipn.MaskedPrefs
+	// vipDraining is the last draining value POSTed to /vip-draining.
+	vipDraining string
 }
 
 // SetPrefs sets the prefs the fake tailscaled reports.
@@ -1795,6 +1799,15 @@ func (lc *localAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		default:
 			panic(fmt.Sprintf("unsupported method %q", r.Method))
 		}
+	case "/localapi/v0/vip-draining":
+		if r.Method != "POST" {
+			panic(fmt.Sprintf("unsupported method %q", r.Method))
+		}
+		lc.Lock()
+		lc.vipDraining = r.URL.Query().Get("draining")
+		lc.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+		return
 	// In the localAPI ServeHTTP method
 	case "/localapi/v0/disconnect-control":
 		if r.Method != "POST" {

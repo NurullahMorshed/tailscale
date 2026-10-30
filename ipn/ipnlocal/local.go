@@ -257,10 +257,12 @@ type LocalBackend struct {
 	health                   *health.Tracker     // always non-nil
 	polc                     policyclient.Client // always non-nil
 	metrics                  metrics
-	e                        wgengine.Engine // non-nil; TODO(bradfitz): remove; use sys
-	vipFlows                 *vipFlowTable   // non-nil when TS_VIP_FLOW_PIN is set; see vipflow.go
-	store                    ipn.StateStore  // non-nil; TODO(bradfitz): remove; use sys
-	dialer                   *tsdial.Dialer  // non-nil; TODO(bradfitz): remove; use sys
+	e                        wgengine.Engine     // non-nil; TODO(bradfitz): remove; use sys
+	vipFlows                 *vipFlowTable       // non-nil when TS_VIP_FLOW_PIN is set; see vipflow.go
+	vipDraining              atomic.Bool         // this node is a draining Tailscale Service host; see vipflow.go
+	stickyServiceIPs         map[netip.Addr]bool // with TS_SERVICE_IP_STICKY, every Service IP hosted so far; b.mu
+	store                    ipn.StateStore      // non-nil; TODO(bradfitz): remove; use sys
+	dialer                   *tsdial.Dialer      // non-nil; TODO(bradfitz): remove; use sys
 	pushDeviceToken          syncs.AtomicValue[string]
 	backendLogID             logid.PublicID // or zero value if logging not in use
 	unregisterSysPolicyWatch func()
@@ -3468,6 +3470,7 @@ func (b *LocalBackend) updateFilterLocked(prefs ipn.PrefsView) {
 		if err := addServiceIPs(&localNetsB, netMap.SelfNode); err != nil {
 			b.logf("addServiceIPs: %v", err)
 		}
+		b.addStickyServiceIPsLocked(&localNetsB, netMap.SelfNode)
 	}
 	if prefs.Valid() {
 		if buildfeatures.HasAdvertiseRoutes {
@@ -5806,6 +5809,9 @@ func (b *LocalBackend) hostInfoWithServicesLocked() *tailcfg.Hostinfo {
 	c := len(hi.Services)
 	hi.Services = append(hi.Services[:c:c], peerAPIServices...)
 	hi.PushDeviceToken = b.pushDeviceToken.Load()
+	if b.vipDraining.Load() && !strings.HasSuffix(hi.App, vipDrainingAppSuffix) {
+		hi.App += vipDrainingAppSuffix
+	}
 
 	// Compare the expected ports from peerAPIServices to the actual ports in hi.Services.
 	expectedPorts := extractPeerAPIPorts(peerAPIServices)

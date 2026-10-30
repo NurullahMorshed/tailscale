@@ -43,6 +43,7 @@ func init() {
 	Register("debug-dial-types", (*Handler).serveDebugDialTypes)
 	Register("debug-log", (*Handler).serveDebugLog)
 	Register("debug-vip-flows", (*Handler).serveDebugVIPFlows)
+	Register("vip-draining", (*Handler).serveVIPDraining)
 	Register("debug-packet-filter-matches", (*Handler).serveDebugPacketFilterMatches)
 	Register("debug-packet-filter-rules", (*Handler).serveDebugPacketFilterRules)
 	Register("debug-peer-endpoint-changes", (*Handler).serveDebugPeerEndpointChanges)
@@ -532,6 +533,27 @@ func (h *Handler) serveDebugVIPFlows(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(h.b.VIPFlowDebugState())
+}
+
+// serveVIPDraining marks this node as a draining Tailscale Service host
+// (?draining=true) or clears it (?draining=false): clients running VIP flow
+// pinning stop sending it new flows. See ipnlocal/vipflow.go.
+func (h *Handler) serveVIPDraining(w http.ResponseWriter, r *http.Request) {
+	if !h.PermitWrite {
+		http.Error(w, "vip-draining access denied", http.StatusForbidden)
+		return
+	}
+	if r.Method != httpm.POST {
+		http.Error(w, "only POST allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	draining, err := strconv.ParseBool(r.FormValue("draining"))
+	if err != nil {
+		http.Error(w, "draining must be true or false", http.StatusBadRequest)
+		return
+	}
+	h.b.SetVIPDraining(draining)
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (h *Handler) serveDebugLog(w http.ResponseWriter, r *http.Request) {

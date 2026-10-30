@@ -27,6 +27,16 @@ package ipnlocal
 // since this process started, and the TS_VIP_PEERS override
 // ("<vip-or-name>=<hostname>,<hostname>;..."). A candidate is only used while
 // it is online.
+//
+// A replica that is shutting down marks its Hostinfo.App with
+// vipDrainingAppSuffix (SetVIPDraining). Clients then send it no new flows but
+// keep its existing ones and keep accepting its return packets, so it can
+// drain. The Hostinfo.App of peers is the one replica-level signal control
+// passes to clients: it strips the Service advertisement of non-primary peers.
+//
+// On the replica itself, TS_SERVICE_IP_STICKY keeps every Service IP this
+// process has hosted in the packet filter's local set, so traffic pinned to it
+// is still accepted after it stops advertising (see addStickyServiceIPsLocked).
 
 import (
 	"hash/fnv"
@@ -37,11 +47,13 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go4.org/netipx"
 	"tailscale.com/envknob"
 	"tailscale.com/net/flowtrack"
 	"tailscale.com/net/packet"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tailcfg/nodecap"
 	"tailscale.com/types/ipproto"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
@@ -49,9 +61,14 @@ import (
 )
 
 var (
-	vipFlowPinEnabled = envknob.RegisterBool("TS_VIP_FLOW_PIN")
-	vipFlowPeersEnv   = envknob.RegisterString("TS_VIP_PEERS")
+	vipFlowPinEnabled  = envknob.RegisterBool("TS_VIP_FLOW_PIN")
+	vipFlowPeersEnv    = envknob.RegisterString("TS_VIP_PEERS")
+	serviceIPStickyEnv = envknob.RegisterBool("TS_SERVICE_IP_STICKY")
 )
+
+// vipDrainingAppSuffix marks the Hostinfo.App of a Service host that is
+// draining: clients stop sending it new flows (see SetVIPDraining).
+const vipDrainingAppSuffix = "+draining"
 
 const (
 	// vipFlowIdleTTL is how long a pin outlives the last packet seen on
@@ -85,13 +102,17 @@ type vipFlowPin struct {
 // vipCandidates is the set of peers that may receive a new flow for one VIP.
 type vipCandidates struct {
 	owner key.NodePublic   // the peer control currently maps the VIP to
-	peers []key.NodePublic // every candidate including owner, sorted, all online
+	peers []key.NodePublic // replicas that take new flows: online, not draining, sorted
 }
 
-// pick chooses the candidate for a new flow by hashing its tuple.
+// pick chooses the candidate for a new flow by hashing its tuple. With no
+// replica taking new flows (every one draining) it falls back to the owner.
 func (c *vipCandidates) pick(t flowtrack.Tuple) key.NodePublic {
-	if len(c.peers) <= 1 {
+	if len(c.peers) == 0 {
 		return c.owner
+	}
+	if len(c.peers) == 1 {
+		return c.peers[0]
 	}
 	h := fnv.New32a()
 	src := t.SrcAddr().As16()
@@ -372,9 +393,14 @@ func (t *vipFlowTable) rebuild(src vipPeerSource) (changed []key.NodePublic) {
 		c := &vipCandidates{owner: owner.Key()}
 		pfx := netip.PrefixFrom(vip, vip.BitLen())
 		for k, p := range cands {
-			c.peers = append(c.peers, k)
+			// Every replica may source the VIP, so a draining one's return
+			// packets for its pinned flows are still accepted; only
+			// replicas that are not draining take new flows.
 			snap.peerVIPs[k] = append(snap.peerVIPs[k], pfx)
 			snap.names[k] = p.Hostinfo().Hostname()
+			if !vipDraining(p) {
+				c.peers = append(c.peers, k)
+			}
 		}
 		slices.SortFunc(c.peers, func(a, b key.NodePublic) int { return a.Compare(b) })
 		snap.byVIP[vip] = c
@@ -420,7 +446,7 @@ func vipSiblings(owner tailcfg.NodeView, peers []tailcfg.NodeView) (out []tailcf
 	if !ok {
 		return nil
 	}
-	app := owner.Hostinfo().App()
+	app := vipBaseApp(owner.Hostinfo().App())
 	tags := owner.Tags().AsSlice()
 	for _, p := range peers {
 		if p.Key() == owner.Key() {
@@ -432,7 +458,7 @@ func vipSiblings(owner tailcfg.NodeView, peers []tailcfg.NodeView) (out []tailcf
 		if pp, ok := vipReplicaPrefix(p.Hostinfo().Hostname()); !ok || pp != prefix {
 			continue
 		}
-		if p.Hostinfo().App() != app || !slices.Equal(p.Tags().AsSlice(), tags) {
+		if vipBaseApp(p.Hostinfo().App()) != app || !slices.Equal(p.Tags().AsSlice(), tags) {
 			continue
 		}
 		out = append(out, p)
@@ -515,4 +541,62 @@ func (b *LocalBackend) vipFlowsNetmapChanged() {
 // tupleOf is the flow key for a parsed TCP packet.
 func tupleOf(p packet.Parsed) flowtrack.Tuple {
 	return flowtrack.MakeTuple(ipproto.TCP, p.Src, p.Dst)
+}
+
+// vipDraining reports whether peer p has announced it is draining.
+func vipDraining(p tailcfg.NodeView) bool {
+	return strings.HasSuffix(p.Hostinfo().App(), vipDrainingAppSuffix)
+}
+
+// vipBaseApp strips the draining marker, so a draining replica still matches
+// its siblings.
+func vipBaseApp(app string) string {
+	return strings.TrimSuffix(app, vipDrainingAppSuffix)
+}
+
+// SetVIPDraining marks (or unmarks) this node as a draining Tailscale Service
+// host by suffixing its Hostinfo.App with vipDrainingAppSuffix and sending the
+// new Hostinfo to control. Clients running VIP flow pinning stop sending it
+// new flows and keep its existing ones. An ingress proxy calls it as it starts
+// to shut down, before it unadvertises its Services.
+func (b *LocalBackend) SetVIPDraining(draining bool) {
+	if b.vipDraining.Swap(draining) == draining {
+		return
+	}
+	b.logf("VIP draining: %v", draining)
+	b.doSetHostinfoFilterServices()
+}
+
+// addStickyServiceIPsLocked adds to localNetsB every Service IP this process
+// has hosted, when TS_SERVICE_IP_STICKY is set. A Service host that stops
+// advertising may lose the Service from its ServiceHost capability, which
+// would make the packet filter drop the traffic still pinned to it while it
+// drains. Keeping the IPs until the process exits keeps that traffic flowing;
+// a Service whose forwarding rules are gone gets no further than the host.
+//
+// b.mu must be held.
+func (b *LocalBackend) addStickyServiceIPsLocked(localNetsB *netipx.IPSetBuilder, selfNode tailcfg.NodeView) {
+	if !serviceIPStickyEnv() || !selfNode.Valid() {
+		return
+	}
+	serviceMap, err := tailcfg.UnmarshalNodeCapViewJSON[tailcfg.ServiceIPMappings](selfNode.CapMap(), nodecap.ServiceHost)
+	if err != nil {
+		return
+	}
+	for _, sm := range serviceMap {
+		for _, addrs := range sm {
+			for _, addr := range addrs {
+				if b.stickyServiceIPs == nil {
+					b.stickyServiceIPs = map[netip.Addr]bool{}
+				}
+				if !b.stickyServiceIPs[addr] {
+					b.logf("Service IP %v sticky until exit (TS_SERVICE_IP_STICKY)", addr)
+				}
+				b.stickyServiceIPs[addr] = true
+			}
+		}
+	}
+	for addr := range b.stickyServiceIPs {
+		localNetsB.Add(addr)
+	}
 }

@@ -5,8 +5,12 @@ package ipnlocal
 
 import (
 	"encoding/binary"
+	"encoding/json"
+	"go4.org/netipx"
 	"net/netip"
 	"slices"
+	"tailscale.com/envknob"
+	"tailscale.com/tailcfg/nodecap"
 	"testing"
 	"time"
 
@@ -329,4 +333,98 @@ func flowTupleFor(src netip.Addr, sport uint16) any {
 	var p packet.Parsed
 	p.Decode(tcp4(src, vipTestVIP, sport, 80, packet.TCPAck))
 	return tupleOf(p)
+}
+
+func TestVIPFlowDrainingReplicaTakesNoNewFlows(t *testing.T) {
+	r0, r1, _, _, client := newVIPTestNodes()
+	r0.vips = []netip.Addr{vipTestVIP}
+	src := &vipTestSource{peers: []tailcfg.NodeView{r0.view(), r1.view(), client.view()}}
+	now := time.Unix(1_700_000_000, 0)
+	tbl := newVIPFlowTable(logger.Discard, func() time.Time { return now })
+	tbl.rebuild(src)
+
+	// Pin some flows to replica1 while it is serving.
+	var pinnedTo1 []uint16
+	for port := uint16(40000); port < 40064; port++ {
+		if k, _ := tbl.lookup(vipTestVIP, tcp4(client.addr, vipTestVIP, port, 80, packet.TCPSyn)); k == r1.key {
+			pinnedTo1 = append(pinnedTo1, port)
+		}
+	}
+	if len(pinnedTo1) == 0 {
+		t.Fatal("no flow spread to replica1")
+	}
+
+	// replica1 starts draining: its App carries the marker.
+	r1.app += vipDrainingAppSuffix
+	src.peers = []tailcfg.NodeView{r0.view(), r1.view(), client.view()}
+	tbl.rebuild(src)
+	snap := tbl.snap.Load()
+	if c := snap.byVIP[vipTestVIP]; !slices.Equal(c.peers, []key.NodePublic{r0.key}) {
+		t.Errorf("new-flow candidates while replica1 drains = %v, want replica0 only", c.peers)
+	}
+	if !slices.Contains(snap.peerVIPs[r1.key], netip.PrefixFrom(vipTestVIP, 32)) {
+		t.Error("a draining replica must stay allowed to source the VIP, or its pinned flows' return packets are dropped")
+	}
+	for port := uint16(50000); port < 50064; port++ {
+		if k, _ := tbl.lookup(vipTestVIP, tcp4(client.addr, vipTestVIP, port, 80, packet.TCPSyn)); k != r0.key {
+			t.Fatalf("new flow went to the draining replica (port %d)", port)
+		}
+	}
+	for _, port := range pinnedTo1 {
+		if k, _ := tbl.lookup(vipTestVIP, tcp4(client.addr, vipTestVIP, port, 80, packet.TCPAck)); k != r1.key {
+			t.Fatalf("flow pinned to the draining replica moved (port %d)", port)
+		}
+	}
+
+	// The draining replica also drains when it is the owner: new flows go to
+	// the other replica, and only fall back to the owner when nothing else is left.
+	r0.vips, r1.vips = nil, []netip.Addr{vipTestVIP}
+	src.peers = []tailcfg.NodeView{r0.view(), r1.view(), client.view()}
+	tbl.rebuild(src)
+	if k, _ := tbl.lookup(vipTestVIP, tcp4(client.addr, vipTestVIP, 60000, 80, packet.TCPSyn)); k != r0.key {
+		t.Errorf("new flow while the draining replica is owner went to %v, want replica0", k)
+	}
+	r0.offline = true
+	src.peers = []tailcfg.NodeView{r0.view(), r1.view(), client.view()}
+	tbl.rebuild(src)
+	if k, _ := tbl.lookup(vipTestVIP, tcp4(client.addr, vipTestVIP, 60001, 80, packet.TCPSyn)); k != r1.key {
+		t.Errorf("with no other replica, a new flow should fall back to the draining owner, got %v", k)
+	}
+}
+
+func TestStickyServiceIPs(t *testing.T) {
+	selfWith := func(ips ...string) tailcfg.NodeView {
+		m := tailcfg.ServiceIPMappings{}
+		for _, ip := range ips {
+			m["svc:a"] = append(m["svc:a"], netip.MustParseAddr(ip))
+		}
+		j, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return (&tailcfg.Node{CapMap: tailcfg.NodeCapMap{nodecap.ServiceHost: []tailcfg.RawMessage{tailcfg.RawMessage(j)}}}).View()
+	}
+	local := func(b *LocalBackend, self tailcfg.NodeView) *netipx.IPSet {
+		var sb netipx.IPSetBuilder
+		b.addStickyServiceIPsLocked(&sb, self)
+		s, _ := sb.IPSet()
+		return s
+	}
+	vip := netip.MustParseAddr("100.100.0.1")
+
+	b := &LocalBackend{logf: t.Logf}
+	if local(b, selfWith("100.100.0.1")).Contains(vip) {
+		t.Fatal("without TS_SERVICE_IP_STICKY nothing is added")
+	}
+
+	envknob.SetenvForTest(t, "TS_SERVICE_IP_STICKY", "1")
+	b = &LocalBackend{logf: t.Logf}
+	if !local(b, selfWith("100.100.0.1")).Contains(vip) {
+		t.Fatal("a hosted Service IP should be local")
+	}
+	// Control drops the Service from this node (it stopped advertising):
+	// the IP stays local until the process exits.
+	if !local(b, selfWith()).Contains(vip) {
+		t.Fatal("a Service IP hosted earlier must stay local after the node stops hosting it")
+	}
 }
