@@ -5,6 +5,7 @@ package ipnlocal
 
 import (
 	"net/netip"
+	"slices"
 	"strings"
 
 	"tailscale.com/feature/buildfeatures"
@@ -26,7 +27,12 @@ import (
 //
 // It is called by wireguard-go on every outbound packet (not cached),
 // so it must be fast.
-func (b *LocalBackend) lookupPeerByIP(ip netip.Addr) (key.NodePublic, bool) {
+//
+// With VIP flow pinning enabled (see vipflow.go), a TCP flow to a
+// Tailscale Service VIP keeps going to the peer it started on, and new
+// flows are spread across the VIP's replicas; only VIP destinations pay
+// for the packet parse.
+func (b *LocalBackend) lookupPeerByIP(_, ip netip.Addr, pkt []byte) (key.NodePublic, bool) {
 	nb := b.currentNode()
 	if nid, ok := nb.NodeByAddr(ip); ok {
 		peer, ok := nb.NodeByID(nid)
@@ -34,6 +40,11 @@ func (b *LocalBackend) lookupPeerByIP(ip netip.Addr) (key.NodePublic, bool) {
 			return key.NodePublic{}, false
 		}
 		return peer.Key(), true
+	}
+	if t := b.vipFlows; t != nil && tsaddr.IsTailscaleIP(ip) {
+		if k, ok := t.lookup(ip, pkt); ok {
+			return k, true
+		}
 	}
 	if pr, ok := nb.routeMgr.Outbound().Lookup(ip); ok {
 		return pr.Key, true
@@ -48,6 +59,20 @@ func (b *LocalBackend) lookupPeerByIP(ip netip.Addr) (key.NodePublic, bool) {
 // lazy peer creation and per-delta peer sync.
 func (b *LocalBackend) peerConfig(k key.NodePublic) (_ wgcfg.PeerConfig, ok bool) {
 	ips, ok := b.currentNode().PeerAllowedIPs(k)
+	if t := b.vipFlows; t != nil {
+		// A replica that is not the VIP's current owner must still be
+		// allowed to source the VIP, or WireGuard drops the return
+		// packets of the flows pinned or spread to it.
+		if extra := t.extraAllowedIPs(k); len(extra) > 0 {
+			ips = slices.Clone(ips)
+			for _, pfx := range extra {
+				if !slices.Contains(ips, pfx) {
+					ips = append(ips, pfx)
+				}
+			}
+			ok = true
+		}
+	}
 	return wgcfg.PeerConfig{AllowedIPs: ips}, ok
 }
 

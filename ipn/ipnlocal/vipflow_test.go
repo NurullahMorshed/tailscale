@@ -1,0 +1,332 @@
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+package ipnlocal
+
+import (
+	"encoding/binary"
+	"net/netip"
+	"slices"
+	"testing"
+	"time"
+
+	"tailscale.com/net/packet"
+	"tailscale.com/tailcfg"
+	"tailscale.com/types/key"
+	"tailscale.com/types/logger"
+)
+
+func TestVIPReplicaPrefix(t *testing.T) {
+	for _, tc := range []struct {
+		in, want string
+		ok       bool
+	}{
+		{"ts-ingress-example-0", "ts-ingress-example", true},
+		{"ts-ingress-example-12", "ts-ingress-example", true},
+		{"gateway", "", false},
+		{"gateway-", "", false},
+		{"gateway-a1", "", false},
+		{"-0", "", false},
+		{"", "", false},
+	} {
+		got, ok := vipReplicaPrefix(tc.in)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("vipReplicaPrefix(%q) = %q, %v; want %q, %v", tc.in, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+func TestParseVIPPeersEnv(t *testing.T) {
+	got := parseVIPPeersEnv(" 100.100.0.1 = Ts-Ingress-0, ts-ingress-1 ; svc.tail.ts.net.=host-a;bad;=x")
+	want := map[string][]string{
+		"100.100.0.1":    {"ts-ingress-0", "ts-ingress-1"},
+		"svc.tail.ts.net": {"host-a"},
+		"":                  {"x"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for k, v := range want {
+		if !slices.Equal(got[k], v) {
+			t.Errorf("key %q: got %v, want %v", k, got[k], v)
+		}
+	}
+	if parseVIPPeersEnv("") != nil {
+		t.Error("empty env should parse to nil")
+	}
+}
+
+// vipTestSource is a vipPeerSource over a static list of nodes.
+type vipTestSource struct {
+	peers []tailcfg.NodeView
+	dns   map[string]netip.Addr
+}
+
+func (s *vipTestSource) Peers() []tailcfg.NodeView { return slices.Clone(s.peers) }
+func (s *vipTestSource) NodeByName(hostname string) (tailcfg.NodeID, bool) {
+	for _, p := range s.peers {
+		if p.Hostinfo().Hostname() == hostname {
+			return p.ID(), true
+		}
+	}
+	return 0, false
+}
+func (s *vipTestSource) ExtraDNSByName(hostname string) (netip.Addr, bool) {
+	ip, ok := s.dns[hostname]
+	return ip, ok
+}
+
+type vipTestNode struct {
+	id       tailcfg.NodeID
+	key      key.NodePublic
+	hostname string
+	app      string
+	tags     []string
+	addr     netip.Addr
+	vips     []netip.Addr // control-mapped VIPs (in AllowedIPs)
+	offline  bool
+}
+
+func (n vipTestNode) view() tailcfg.NodeView {
+	online := !n.offline
+	node := &tailcfg.Node{
+		ID:        n.id,
+		Key:       n.key,
+		Name:      n.hostname + ".example.ts.net.",
+		Hostinfo:  (&tailcfg.Hostinfo{Hostname: n.hostname, App: n.app}).View(),
+		Tags:      n.tags,
+		Addresses: []netip.Prefix{netip.PrefixFrom(n.addr, 32)},
+		Online:    &online,
+	}
+	node.AllowedIPs = append(node.AllowedIPs, netip.PrefixFrom(n.addr, 32))
+	for _, v := range n.vips {
+		node.AllowedIPs = append(node.AllowedIPs, netip.PrefixFrom(v, 32))
+	}
+	return node.View()
+}
+
+var (
+	vipTestVIP   = netip.MustParseAddr("100.100.0.1")
+	vipTestOther = netip.MustParseAddr("100.107.232.254")
+)
+
+func newVIPTestNodes() (replica0, replica1, replica2, other, client vipTestNode) {
+	mk := func(id tailcfg.NodeID, host, app string, tags []string, addr string) vipTestNode {
+		return vipTestNode{id: id, key: key.NewNode().Public(), hostname: host, app: app, tags: tags, addr: netip.MustParseAddr(addr)}
+	}
+	tags := []string{"tag:k8s-example"}
+	replica0 = mk(1, "ts-ingress-example-0", "k8s-operator-proxygroup-ingress", tags, "100.64.0.1")
+	replica1 = mk(2, "ts-ingress-example-1", "k8s-operator-proxygroup-ingress", tags, "100.64.0.2")
+	replica2 = mk(3, "ts-ingress-example-2", "k8s-operator-proxygroup-ingress", tags, "100.64.0.3")
+	other = mk(4, "ts-ingress-other-0", "k8s-operator-proxygroup-ingress", tags, "100.64.0.4")
+	client = mk(5, "laptop-0", "", nil, "100.64.0.9")
+	return
+}
+
+func TestVIPFlowRebuildCandidates(t *testing.T) {
+	r0, r1, r2, other, client := newVIPTestNodes()
+	r0.vips = []netip.Addr{vipTestVIP}
+	r2.offline = true
+	src := &vipTestSource{peers: []tailcfg.NodeView{r0.view(), r1.view(), r2.view(), other.view(), client.view()}}
+
+	tbl := newVIPFlowTable(logger.Discard, time.Now)
+	changed := tbl.rebuild(src)
+	snap := tbl.snap.Load()
+	c := snap.byVIP[vipTestVIP]
+	if c == nil {
+		t.Fatal("VIP not discovered")
+	}
+	if c.owner != r0.key {
+		t.Errorf("owner = %v, want replica0", snap.names[c.owner])
+	}
+	wantPeers := []key.NodePublic{r0.key, r1.key}
+	slices.SortFunc(wantPeers, func(a, b key.NodePublic) int { return a.Compare(b) })
+	if !slices.Equal(c.peers, wantPeers) {
+		t.Errorf("candidates = %v, want replica0+replica1 (offline replica2 and the -gpu group excluded)", c.peers)
+	}
+	vipPfx := netip.PrefixFrom(vipTestVIP, 32)
+	for _, k := range wantPeers {
+		if !slices.Contains(snap.peerVIPs[k], vipPfx) {
+			t.Errorf("peer %v missing VIP in extra allowed IPs", snap.names[k])
+		}
+	}
+	if _, ok := snap.peerVIPs[r2.key]; ok {
+		t.Error("offline replica2 must not be allowed to source the VIP")
+	}
+	if len(changed) != 2 {
+		t.Errorf("changed peers = %d, want 2", len(changed))
+	}
+
+	// Control fails the VIP over to replica1: replica0 stays a candidate
+	// as a seen owner, and no peer's extra prefixes change.
+	r0.vips, r1.vips = nil, []netip.Addr{vipTestVIP}
+	src.peers = []tailcfg.NodeView{r0.view(), r1.view(), r2.view(), other.view(), client.view()}
+	changed = tbl.rebuild(src)
+	snap = tbl.snap.Load()
+	c = snap.byVIP[vipTestVIP]
+	if c.owner != r1.key || !slices.Equal(c.peers, wantPeers) {
+		t.Errorf("after failover: owner %v candidates %v", snap.names[c.owner], c.peers)
+	}
+	if len(changed) != 0 {
+		t.Errorf("after failover changed = %v, want none", changed)
+	}
+
+	// replica0 goes offline: it leaves the candidates and its extra prefix is withdrawn.
+	r0.offline = true
+	src.peers = []tailcfg.NodeView{r0.view(), r1.view(), r2.view(), other.view(), client.view()}
+	changed = tbl.rebuild(src)
+	snap = tbl.snap.Load()
+	c = snap.byVIP[vipTestVIP]
+	if !slices.Equal(c.peers, []key.NodePublic{r1.key}) {
+		t.Errorf("after replica0 offline: candidates %v, want replica1 only", c.peers)
+	}
+	if !slices.Contains(changed, r0.key) {
+		t.Errorf("replica0 should be reported changed, got %v", changed)
+	}
+
+	// The static override adds the -gpu group's pod by hostname, keyed by VIP or by DNS name.
+	tbl2 := newVIPFlowTable(logger.Discard, time.Now)
+	tbl2.static = map[string][]string{"svc.example.ts.net": {"ts-ingress-other-0"}}
+	src.dns = map[string]netip.Addr{"svc.example.ts.net": vipTestVIP}
+	tbl2.rebuild(src)
+	if c := tbl2.snap.Load().byVIP[vipTestVIP]; !slices.Contains(c.peers, other.key) {
+		t.Errorf("static override not applied: candidates %v", c.peers)
+	}
+}
+
+// tcp4 builds a minimal IPv4+TCP packet; Decode does not verify checksums.
+func tcp4(src, dst netip.Addr, sport, dport uint16, flags packet.TCPFlag) []byte {
+	b := make([]byte, 40)
+	b[0] = 0x45
+	binary.BigEndian.PutUint16(b[2:], 40)
+	b[8] = 64
+	b[9] = 6
+	s, d := src.As4(), dst.As4()
+	copy(b[12:], s[:])
+	copy(b[16:], d[:])
+	binary.BigEndian.PutUint16(b[20:], sport)
+	binary.BigEndian.PutUint16(b[22:], dport)
+	b[32] = 5 << 4
+	b[33] = byte(flags)
+	return b
+}
+
+func TestVIPFlowLookupPinsAndSpreads(t *testing.T) {
+	r0, r1, _, _, client := newVIPTestNodes()
+	r0.vips = []netip.Addr{vipTestVIP}
+	src := &vipTestSource{peers: []tailcfg.NodeView{r0.view(), r1.view(), client.view()}}
+	now := time.Unix(1_700_000_000, 0)
+	tbl := newVIPFlowTable(logger.Discard, func() time.Time { return now })
+	tbl.rebuild(src)
+
+	// Unknown destination: not a VIP this table knows.
+	if _, ok := tbl.lookup(vipTestOther, tcp4(client.addr, vipTestOther, 40000, 80, packet.TCPSyn)); ok {
+		t.Fatal("unknown VIP should not be claimed")
+	}
+
+	// New SYNs spread across both replicas.
+	seen := map[key.NodePublic]int{}
+	for port := uint16(40000); port < 40064; port++ {
+		k, ok := tbl.lookup(vipTestVIP, tcp4(client.addr, vipTestVIP, port, 80, packet.TCPSyn))
+		if !ok {
+			t.Fatalf("port %d: VIP not claimed", port)
+		}
+		seen[k]++
+	}
+	if seen[r0.key] == 0 || seen[r1.key] == 0 || len(seen) != 2 {
+		t.Fatalf("spread = %v, want both replicas", seen)
+	}
+	if n := tbl.nflows.Load(); n != 64 {
+		t.Fatalf("pins = %d, want 64", n)
+	}
+
+	// Spreading is deterministic for a tuple.
+	a, _ := tbl.lookup(vipTestVIP, tcp4(client.addr, vipTestVIP, 40000, 80, packet.TCPAck))
+	b, _ := tbl.lookup(vipTestVIP, tcp4(client.addr, vipTestVIP, 40000, 80, packet.TCPAck))
+	if a != b {
+		t.Fatal("same tuple resolved to different peers")
+	}
+
+	// Find a flow pinned to replica1 (the non-owner), then fail the VIP over
+	// to replica1 and back: the pins must not move.
+	var pinnedTo1 uint16
+	for port := uint16(40000); port < 40064; port++ {
+		if k, _ := tbl.lookup(vipTestVIP, tcp4(client.addr, vipTestVIP, port, 80, packet.TCPAck)); k == r1.key {
+			pinnedTo1 = port
+			break
+		}
+	}
+	var pinnedTo0 uint16
+	for port := uint16(40000); port < 40064; port++ {
+		if k, _ := tbl.lookup(vipTestVIP, tcp4(client.addr, vipTestVIP, port, 80, packet.TCPAck)); k == r0.key {
+			pinnedTo0 = port
+			break
+		}
+	}
+	r0.vips, r1.vips = nil, []netip.Addr{vipTestVIP}
+	src.peers = []tailcfg.NodeView{r0.view(), r1.view(), client.view()}
+	tbl.rebuild(src)
+	if k, _ := tbl.lookup(vipTestVIP, tcp4(client.addr, vipTestVIP, pinnedTo0, 80, packet.TCPAck)); k != r0.key {
+		t.Error("flow pinned to replica0 moved after failover")
+	}
+	if k, _ := tbl.lookup(vipTestVIP, tcp4(client.addr, vipTestVIP, pinnedTo1, 80, packet.TCPAck)); k != r1.key {
+		t.Error("flow pinned to replica1 moved after failover")
+	}
+
+	// A non-SYN packet of an unknown flow goes to the current owner and is pinned there.
+	if k, _ := tbl.lookup(vipTestVIP, tcp4(client.addr, vipTestVIP, 50000, 80, packet.TCPAck)); k != r1.key {
+		t.Error("unknown mid-flow packet should go to the current owner")
+	}
+
+	// RST evicts the pin and is still delivered to the pinned peer.
+	before := tbl.nflows.Load()
+	if k, _ := tbl.lookup(vipTestVIP, tcp4(client.addr, vipTestVIP, pinnedTo0, 80, packet.TCPRst|packet.TCPAck)); k != r0.key {
+		t.Error("RST not delivered to the pinned peer")
+	}
+	if tbl.nflows.Load() != before-1 {
+		t.Error("RST did not evict the pin")
+	}
+
+	// The pinned peer goes offline: the flow falls back to the owner and the
+	// pin is dropped.
+	r0.offline = true
+	src.peers = []tailcfg.NodeView{r0.view(), r1.view(), client.view()}
+	tbl.rebuild(src)
+	k, _ := tbl.lookup(vipTestVIP, tcp4(client.addr, vipTestVIP, pinnedTo0, 80, packet.TCPAck))
+	if k != r1.key {
+		t.Errorf("flow to an offline peer should fall back to the owner, got %v", k)
+	}
+
+	// Sweep: idle pins expire, a closing pin expires sooner. Pick a flow
+	// still pinned to the live replica, other than pinnedTo1.
+	var fin uint16
+	for port := uint16(40000); port < 40064; port++ {
+		if port == pinnedTo1 {
+			continue
+		}
+		if v, ok := tbl.flows.Load(flowTupleFor(client.addr, port)); ok && v.(*vipFlowPin).peer == r1.key {
+			fin = port
+			break
+		}
+	}
+	tbl.lookup(vipTestVIP, tcp4(client.addr, vipTestVIP, fin, 80, packet.TCPFin|packet.TCPAck))
+	now = now.Add(vipFlowClosingTTL + time.Second)
+	tbl.sweep()
+	if _, ok := tbl.flows.Load(flowTupleFor(client.addr, fin)); ok {
+		t.Error("closing pin survived its TTL")
+	}
+	if _, ok := tbl.flows.Load(flowTupleFor(client.addr, pinnedTo1)); !ok {
+		t.Error("active pin evicted before its idle TTL")
+	}
+	now = now.Add(vipFlowIdleTTL)
+	tbl.sweep()
+	if n := tbl.nflows.Load(); n != 0 {
+		t.Errorf("pins after idle TTL = %d, want 0", n)
+	}
+}
+
+func flowTupleFor(src netip.Addr, sport uint16) any {
+	var p packet.Parsed
+	p.Decode(tcp4(src, vipTestVIP, sport, 80, packet.TCPAck))
+	return tupleOf(p)
+}

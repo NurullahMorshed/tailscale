@@ -736,13 +736,13 @@ func (e *userspaceEngine) MarkDevicePeerForHandshake(k key.NodePublic) {
 // WireGuard AllowedIPs trie, which only contains peers that already exist
 // in the device. Callers without a LocalBackend that need outbound packets
 // to lazily create peers must install their own callback.
-func (e *userspaceEngine) SetPeerByIPPacketFunc(fn func(netip.Addr) (_ key.NodePublic, ok bool)) {
+func (e *userspaceEngine) SetPeerByIPPacketFunc(fn func(src, dst netip.Addr, pkt []byte) (_ key.NodePublic, ok bool)) {
 	if fn == nil {
 		e.wgdev.SetPeerByIPPacketFunc(nil)
 		return
 	}
-	e.wgdev.SetPeerByIPPacketFunc(func(_, dst netip.Addr, _ []byte) (device.NoisePublicKey, bool) {
-		if pk, ok := fn(dst); ok {
+	e.wgdev.SetPeerByIPPacketFunc(func(src, dst netip.Addr, pkt []byte) (device.NoisePublicKey, bool) {
+		if pk, ok := fn(src, dst, pkt); ok {
 			return pk.Raw32(), true
 		}
 		return device.NoisePublicKey{}, false

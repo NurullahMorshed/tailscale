@@ -1,0 +1,518 @@
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+package ipnlocal
+
+// VIP flow pinning (Inworld fork).
+//
+// A Tailscale Service VIP is advertised by several replicas, but the control
+// plane maps it to exactly one of them in every client's netmap (the primary)
+// and tells clients nothing about the others. When the primary changes, every
+// client moves the VIP route at once: packets of open TCP flows go to the new
+// primary, which has no state for them, and the old primary's return packets
+// are dropped by WireGuard's per-peer source check. Open flows hang until
+// something times them out, even though the old replica is alive and would
+// keep forwarding them.
+//
+// With TS_VIP_FLOW_PIN set, outbound TCP flows to a VIP are pinned to the peer
+// they started on for as long as that peer is online, and new flows are spread
+// across every replica we can identify as serving the VIP. Return packets from
+// a non-primary replica are accepted by adding the VIP to that peer's allowed
+// source prefixes (see [LocalBackend.peerConfig]).
+//
+// Replicas are discovered from what a client can see: the owner of the VIP
+// route, its sibling replicas (same hostname prefix before the trailing
+// ordinal, same Hostinfo.App, same tags; the Kubernetes operator names
+// ProxyGroup replicas <group>-<ordinal>), every peer that has owned the VIP
+// since this process started, and the TS_VIP_PEERS override
+// ("<vip-or-name>=<hostname>,<hostname>;..."). A candidate is only used while
+// it is online.
+
+import (
+	"hash/fnv"
+	"net/netip"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"tailscale.com/envknob"
+	"tailscale.com/net/flowtrack"
+	"tailscale.com/net/packet"
+	"tailscale.com/net/tsaddr"
+	"tailscale.com/tailcfg"
+	"tailscale.com/types/ipproto"
+	"tailscale.com/types/key"
+	"tailscale.com/types/logger"
+	"tailscale.com/util/clientmetric"
+)
+
+var (
+	vipFlowPinEnabled = envknob.RegisterBool("TS_VIP_FLOW_PIN")
+	vipFlowPeersEnv   = envknob.RegisterString("TS_VIP_PEERS")
+)
+
+const (
+	// vipFlowIdleTTL is how long a pin outlives the last packet seen on
+	// its flow. Consumers behind an Istio keepalive DestinationRule probe
+	// every 10s, so a live flow never goes quiet this long.
+	vipFlowIdleTTL = 15 * time.Minute
+	// vipFlowClosingTTL bounds a pin after a FIN was seen on its flow,
+	// long enough for the closing handshake's final segments.
+	vipFlowClosingTTL = 30 * time.Second
+	// vipFlowMaxEntries bounds the table; above it new flows are routed
+	// but not pinned until the sweeper makes room.
+	vipFlowMaxEntries  = 65536
+	vipFlowSweepPeriod = 30 * time.Second
+)
+
+var (
+	metricVIPFlowPinned      = clientmetric.NewCounter("localbackend_vipflow_pinned")
+	metricVIPFlowSpread      = clientmetric.NewCounter("localbackend_vipflow_spread_to_non_owner")
+	metricVIPFlowEvictedRST  = clientmetric.NewCounter("localbackend_vipflow_evicted_rst")
+	metricVIPFlowEvictedDead = clientmetric.NewCounter("localbackend_vipflow_evicted_peer_gone")
+	metricVIPFlowEvictedIdle = clientmetric.NewCounter("localbackend_vipflow_evicted_idle")
+)
+
+// vipFlowPin is one pinned flow.
+type vipFlowPin struct {
+	peer     key.NodePublic
+	lastSeen atomic.Int64 // unix nanoseconds of the last outbound packet
+	closing  atomic.Bool  // a FIN was seen; the pin expires on vipFlowClosingTTL
+}
+
+// vipCandidates is the set of peers that may receive a new flow for one VIP.
+type vipCandidates struct {
+	owner key.NodePublic   // the peer control currently maps the VIP to
+	peers []key.NodePublic // every candidate including owner, sorted, all online
+}
+
+// pick chooses the candidate for a new flow by hashing its tuple.
+func (c *vipCandidates) pick(t flowtrack.Tuple) key.NodePublic {
+	if len(c.peers) <= 1 {
+		return c.owner
+	}
+	h := fnv.New32a()
+	src := t.SrcAddr().As16()
+	h.Write(src[:])
+	var ports [4]byte
+	ports[0], ports[1] = byte(t.SrcPort()>>8), byte(t.SrcPort())
+	ports[2], ports[3] = byte(t.DstPort()>>8), byte(t.DstPort())
+	h.Write(ports[:])
+	return c.peers[int(h.Sum32()%uint32(len(c.peers)))]
+}
+
+// vipSnapshot is the immutable per-netmap view the packet path reads.
+type vipSnapshot struct {
+	byVIP    map[netip.Addr]*vipCandidates
+	peerVIPs map[key.NodePublic][]netip.Prefix // VIP prefixes each candidate must be allowed to source
+	names    map[key.NodePublic]string         // hostnames, for logs and debugging
+}
+
+// vipFlowTable holds the pins and the current snapshot.
+type vipFlowTable struct {
+	logf logger.Logf
+	now  func() time.Time
+
+	snap   atomic.Pointer[vipSnapshot]
+	flows  sync.Map // flowtrack.Tuple -> *vipFlowPin
+	nflows atomic.Int64
+
+	mu         sync.Mutex
+	seenOwners map[netip.Addr]map[key.NodePublic]bool
+	static     map[string][]string // TS_VIP_PEERS: VIP address or name -> hostnames
+}
+
+func newVIPFlowTable(logf logger.Logf, now func() time.Time) *vipFlowTable {
+	t := &vipFlowTable{logf: logger.WithPrefix(logf, "vipflow: "), now: now}
+	t.static = parseVIPPeersEnv(vipFlowPeersEnv())
+	if len(t.static) > 0 {
+		t.logf("static candidates: %v", t.static)
+	}
+	return t
+}
+
+// parseVIPPeersEnv parses "<vip>=<host>,<host>;<vip>=<host>".
+func parseVIPPeersEnv(s string) map[string][]string {
+	out := map[string][]string{}
+	for entry := range strings.SplitSeq(s, ";") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		vip, hosts, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		vip = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(vip), "."))
+		for h := range strings.SplitSeq(hosts, ",") {
+			if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
+				out[vip] = append(out[vip], h)
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// lookup returns the peer an outbound packet to the VIP dst should go to, and
+// whether dst is a VIP this table knows. It runs on the packet path.
+func (t *vipFlowTable) lookup(dst netip.Addr, pkt []byte) (key.NodePublic, bool) {
+	snap := t.snap.Load()
+	if snap == nil {
+		return key.NodePublic{}, false
+	}
+	c := snap.byVIP[dst]
+	if c == nil {
+		return key.NodePublic{}, false
+	}
+	var p packet.Parsed
+	p.Decode(pkt)
+	if p.IPProto != ipproto.TCP {
+		return c.owner, true
+	}
+	tuple := tupleOf(p)
+	now := t.now()
+	if v, ok := t.flows.Load(tuple); ok {
+		pin := v.(*vipFlowPin)
+		if p.TCPFlags&packet.TCPRst != 0 {
+			t.evict(tuple)
+			metricVIPFlowEvictedRST.Add(1)
+			return pin.peer, true
+		}
+		if _, live := snap.peerVIPs[pin.peer]; live {
+			pin.lastSeen.Store(now.UnixNano())
+			if p.TCPFlags&packet.TCPFin != 0 {
+				pin.closing.Store(true)
+			}
+			return pin.peer, true
+		}
+		// The pinned peer is gone or offline. The flow is dead either way;
+		// let it fall through to a fresh choice so a retransmitted SYN
+		// still lands somewhere useful.
+		t.evict(tuple)
+		metricVIPFlowEvictedDead.Add(1)
+	}
+	peer := c.owner
+	if p.TCPFlags&packet.TCPSyn != 0 && p.TCPFlags&packet.TCPAck == 0 {
+		peer = c.pick(tuple)
+		if peer != c.owner {
+			metricVIPFlowSpread.Add(1)
+		}
+	}
+	if t.nflows.Load() < vipFlowMaxEntries {
+		pin := &vipFlowPin{peer: peer}
+		pin.lastSeen.Store(now.UnixNano())
+		// A first-seen packet that already carries FIN (a flow that
+		// predates us, or one whose pin was just dropped) only needs
+		// the closing handshake to finish.
+		pin.closing.Store(p.TCPFlags&packet.TCPFin != 0)
+		if _, loaded := t.flows.LoadOrStore(tuple, pin); !loaded {
+			t.nflows.Add(1)
+			metricVIPFlowPinned.Add(1)
+		}
+	}
+	return peer, true
+}
+
+func (t *vipFlowTable) evict(tuple flowtrack.Tuple) {
+	if _, loaded := t.flows.LoadAndDelete(tuple); loaded {
+		t.nflows.Add(-1)
+	}
+}
+
+// extraAllowedIPs returns the VIP prefixes peer k must be allowed to source
+// in addition to what control gave it.
+func (t *vipFlowTable) extraAllowedIPs(k key.NodePublic) []netip.Prefix {
+	snap := t.snap.Load()
+	if snap == nil {
+		return nil
+	}
+	return snap.peerVIPs[k]
+}
+
+// sweep evicts idle, closed and dead pins, and trims the table when it is
+// over capacity. It returns the number of pins evicted.
+func (t *vipFlowTable) sweep() (evicted int) {
+	snap := t.snap.Load()
+	now := t.now().UnixNano()
+	over := t.nflows.Load() > vipFlowMaxEntries
+	t.flows.Range(func(k, v any) bool {
+		pin := v.(*vipFlowPin)
+		age := time.Duration(now - pin.lastSeen.Load())
+		drop := age > vipFlowIdleTTL ||
+			(pin.closing.Load() && age > vipFlowClosingTTL) ||
+			(over && age > vipFlowIdleTTL/2)
+		if !drop && snap != nil {
+			if _, live := snap.peerVIPs[pin.peer]; !live {
+				drop = true
+			}
+		}
+		if drop {
+			t.evict(k.(flowtrack.Tuple))
+			evicted++
+		}
+		return true
+	})
+	if evicted > 0 {
+		metricVIPFlowEvictedIdle.Add(int64(evicted))
+	}
+	return evicted
+}
+
+// run sweeps periodically until ctx is done.
+func (t *vipFlowTable) run(done <-chan struct{}) {
+	tick := time.NewTicker(vipFlowSweepPeriod)
+	defer tick.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-tick.C:
+			if n := t.sweep(); n > 0 {
+				t.logf("evicted %d pins, %d remain", n, t.nflows.Load())
+			}
+		}
+	}
+}
+
+// vipPeerSource is what rebuild needs from the netmap: the peers, and name
+// lookups for the static override.
+type vipPeerSource interface {
+	Peers() []tailcfg.NodeView
+	NodeByName(hostname string) (tailcfg.NodeID, bool)
+	ExtraDNSByName(hostname string) (netip.Addr, bool)
+}
+
+// rebuild recomputes the snapshot from the current peers and returns the
+// peers whose extra allowed prefixes changed, so the caller can sync them
+// into the WireGuard device.
+func (t *vipFlowTable) rebuild(src vipPeerSource) (changed []key.NodePublic) {
+	peers := src.Peers()
+	byID := make(map[tailcfg.NodeID]tailcfg.NodeView, len(peers))
+	for _, p := range peers {
+		byID[p.ID()] = p
+	}
+	online := func(p tailcfg.NodeView) bool {
+		o := p.Online()
+		return !o.Valid() || o.Get()
+	}
+
+	// Owners: every single tailscale address in a peer's AllowedIPs that is
+	// not one of its own addresses is a VIP control mapped to that peer.
+	owners := map[netip.Addr]tailcfg.NodeView{}
+	for _, p := range peers {
+		for _, pfx := range p.AllowedIPs().All() {
+			if !pfx.IsSingleIP() || !tsaddr.IsTailscaleIP(pfx.Addr()) {
+				continue
+			}
+			if slices.ContainsFunc(p.Addresses().AsSlice(), func(a netip.Prefix) bool { return a.Addr() == pfx.Addr() }) {
+				continue
+			}
+			owners[pfx.Addr()] = p
+		}
+	}
+
+	t.mu.Lock()
+	if t.seenOwners == nil {
+		t.seenOwners = map[netip.Addr]map[key.NodePublic]bool{}
+	}
+	for vip, p := range owners {
+		if t.seenOwners[vip] == nil {
+			t.seenOwners[vip] = map[key.NodePublic]bool{}
+		}
+		t.seenOwners[vip][p.Key()] = true
+	}
+	seen := make(map[netip.Addr]map[key.NodePublic]bool, len(t.seenOwners))
+	for vip, m := range t.seenOwners {
+		seen[vip] = m
+	}
+	static := t.static
+	t.mu.Unlock()
+
+	snap := &vipSnapshot{
+		byVIP:    make(map[netip.Addr]*vipCandidates, len(owners)),
+		peerVIPs: map[key.NodePublic][]netip.Prefix{},
+		names:    map[key.NodePublic]string{},
+	}
+	for vip, owner := range owners {
+		cands := map[key.NodePublic]tailcfg.NodeView{owner.Key(): owner}
+		for _, p := range vipSiblings(owner, peers) {
+			cands[p.Key()] = p
+		}
+		for k := range seen[vip] {
+			for _, p := range peers {
+				if p.Key() == k && online(p) {
+					cands[k] = p
+				}
+			}
+		}
+		for _, name := range static[vip.String()] {
+			if nid, ok := src.NodeByName(name); ok {
+				if p, ok := byID[nid]; ok && online(p) {
+					cands[p.Key()] = p
+				}
+			}
+		}
+		for name, hosts := range static {
+			if ip, ok := src.ExtraDNSByName(name); !ok || ip != vip {
+				continue
+			}
+			for _, h := range hosts {
+				if nid, ok := src.NodeByName(h); ok {
+					if p, ok := byID[nid]; ok && online(p) {
+						cands[p.Key()] = p
+					}
+				}
+			}
+		}
+		c := &vipCandidates{owner: owner.Key()}
+		pfx := netip.PrefixFrom(vip, vip.BitLen())
+		for k, p := range cands {
+			c.peers = append(c.peers, k)
+			snap.peerVIPs[k] = append(snap.peerVIPs[k], pfx)
+			snap.names[k] = p.Hostinfo().Hostname()
+		}
+		slices.SortFunc(c.peers, func(a, b key.NodePublic) int { return a.Compare(b) })
+		snap.byVIP[vip] = c
+	}
+	for k := range snap.peerVIPs {
+		slices.SortFunc(snap.peerVIPs[k], func(a, b netip.Prefix) int { return a.Addr().Compare(b.Addr()) })
+	}
+
+	old := t.snap.Swap(snap)
+	var oldPeerVIPs map[key.NodePublic][]netip.Prefix
+	if old != nil {
+		oldPeerVIPs = old.peerVIPs
+	}
+	for k, pfxs := range snap.peerVIPs {
+		if !slices.Equal(oldPeerVIPs[k], pfxs) {
+			changed = append(changed, k)
+		}
+	}
+	for k := range oldPeerVIPs {
+		if _, ok := snap.peerVIPs[k]; !ok {
+			changed = append(changed, k)
+		}
+	}
+	for vip, c := range snap.byVIP {
+		if old != nil {
+			if oc := old.byVIP[vip]; oc != nil && oc.owner == c.owner && slices.Equal(oc.peers, c.peers) {
+				continue
+			}
+		}
+		names := make([]string, 0, len(c.peers))
+		for _, k := range c.peers {
+			names = append(names, snap.names[k])
+		}
+		t.logf("VIP %v: owner %s, candidates %v", vip, snap.names[c.owner], names)
+	}
+	return changed
+}
+
+// vipSiblings returns the online peers that look like replicas of owner:
+// same hostname prefix before a trailing "-<ordinal>", same app and tags.
+func vipSiblings(owner tailcfg.NodeView, peers []tailcfg.NodeView) (out []tailcfg.NodeView) {
+	prefix, ok := vipReplicaPrefix(owner.Hostinfo().Hostname())
+	if !ok {
+		return nil
+	}
+	app := owner.Hostinfo().App()
+	tags := owner.Tags().AsSlice()
+	for _, p := range peers {
+		if p.Key() == owner.Key() {
+			continue
+		}
+		if o := p.Online(); o.Valid() && !o.Get() {
+			continue
+		}
+		if pp, ok := vipReplicaPrefix(p.Hostinfo().Hostname()); !ok || pp != prefix {
+			continue
+		}
+		if p.Hostinfo().App() != app || !slices.Equal(p.Tags().AsSlice(), tags) {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// vipReplicaPrefix strips a trailing "-<digits>" from a hostname.
+func vipReplicaPrefix(hostname string) (string, bool) {
+	i := strings.LastIndexByte(hostname, '-')
+	if i <= 0 || i == len(hostname)-1 {
+		return "", false
+	}
+	for _, c := range hostname[i+1:] {
+		if c < '0' || c > '9' {
+			return "", false
+		}
+	}
+	return hostname[:i], true
+}
+
+// VIPFlowDebug is the localapi debug-vip-flows payload.
+type VIPFlowDebug struct {
+	Enabled bool
+	VIPs    map[string]VIPFlowDebugVIP `json:",omitempty"`
+	Flows   int64
+	PerPeer map[string]int `json:",omitempty"`
+}
+
+type VIPFlowDebugVIP struct {
+	Owner      string
+	Candidates []string
+}
+
+// VIPFlowDebugState reports the pin table for debugging.
+func (b *LocalBackend) VIPFlowDebugState() VIPFlowDebug {
+	t := b.vipFlows
+	if t == nil {
+		return VIPFlowDebug{}
+	}
+	d := VIPFlowDebug{Enabled: true, Flows: t.nflows.Load(), VIPs: map[string]VIPFlowDebugVIP{}, PerPeer: map[string]int{}}
+	snap := t.snap.Load()
+	name := func(k key.NodePublic) string {
+		if snap != nil {
+			if n := snap.names[k]; n != "" {
+				return n
+			}
+		}
+		return k.ShortString()
+	}
+	if snap != nil {
+		for vip, c := range snap.byVIP {
+			v := VIPFlowDebugVIP{Owner: name(c.owner)}
+			for _, k := range c.peers {
+				v.Candidates = append(v.Candidates, name(k))
+			}
+			d.VIPs[vip.String()] = v
+		}
+	}
+	t.flows.Range(func(_, v any) bool {
+		d.PerPeer[name(v.(*vipFlowPin).peer)]++
+		return true
+	})
+	return d
+}
+
+// vipFlowsNetmapChanged rebuilds the VIP snapshot after a netmap change and
+// syncs the WireGuard device for peers whose allowed source prefixes
+// changed. b.mu must be held.
+func (b *LocalBackend) vipFlowsNetmapChanged() {
+	t := b.vipFlows
+	if t == nil {
+		return
+	}
+	for _, k := range t.rebuild(b.currentNode()) {
+		b.e.SyncDevicePeer(k)
+	}
+}
+
+// tupleOf is the flow key for a parsed TCP packet.
+func tupleOf(p packet.Parsed) flowtrack.Tuple {
+	return flowtrack.MakeTuple(ipproto.TCP, p.Src, p.Dst)
+}

@@ -258,6 +258,7 @@ type LocalBackend struct {
 	polc                     policyclient.Client // always non-nil
 	metrics                  metrics
 	e                        wgengine.Engine // non-nil; TODO(bradfitz): remove; use sys
+	vipFlows                 *vipFlowTable   // non-nil when TS_VIP_FLOW_PIN is set; see vipflow.go
 	store                    ipn.StateStore  // non-nil; TODO(bradfitz): remove; use sys
 	dialer                   *tsdial.Dialer  // non-nil; TODO(bradfitz): remove; use sys
 	pushDeviceToken          syncs.AtomicValue[string]
@@ -633,6 +634,11 @@ func NewLocalBackend(logf logger.Logf, logID logid.PublicID, sys *tsd.System, lo
 	b.currentNodeAtomic.Store(nb)
 	nb.ready()
 
+	if vipFlowPinEnabled() {
+		b.vipFlows = newVIPFlowTable(b.logf, b.clock.Now)
+		go b.vipFlows.run(ctx.Done())
+		b.logf("VIP flow pinning enabled (TS_VIP_FLOW_PIN)")
+	}
 	e.SetPeerByIPPacketFunc(b.lookupPeerByIP)
 	e.SetPeerConfigFunc(b.peerConfig)
 	e.SetPeerForIPFunc(b.PeerForIP)
@@ -2496,6 +2502,9 @@ func (b *LocalBackend) UpdateNetmapDelta(muts []netmap.NodeMutation) (handled bo
 	needsAuthReconfig := netmapDeltaNeedsAuthReconfig(cn, muts)
 
 	deltaRes, _ := cn.UpdateNetmapDelta(muts)
+	// Rebuild the VIP flow snapshot before the SyncDevicePeer calls below,
+	// so a peer whose VIP route moved is synced with its extra prefixes.
+	b.vipFlowsNetmapChanged()
 	if buildfeatures.HasDrive {
 		// Drive's lazy remotes-source caches its rebuild keyed by this
 		// generation, so any delta — peer add/remove, address change,
@@ -7376,6 +7385,7 @@ func (b *LocalBackend) setNetMapLocked(nm *netmap.NetworkMap) {
 		login = cmp.Or(profileFromView(nm.UserProfiles[nm.User()]).LoginName, "<missing-profile>")
 	}
 	discoChanged, routeChanged := b.currentNode().SetNetMap(nm)
+	b.vipFlowsNetmapChanged()
 	b.setDataPlanePeerRoutes()
 	if ms, ok := b.sys.MagicSock.GetOK(); ok {
 		if nm != nil {

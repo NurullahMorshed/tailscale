@@ -42,6 +42,7 @@ func init() {
 	Register("debug-derp-region", (*Handler).serveDebugDERPRegion)
 	Register("debug-dial-types", (*Handler).serveDebugDialTypes)
 	Register("debug-log", (*Handler).serveDebugLog)
+	Register("debug-vip-flows", (*Handler).serveDebugVIPFlows)
 	Register("debug-packet-filter-matches", (*Handler).serveDebugPacketFilterMatches)
 	Register("debug-packet-filter-rules", (*Handler).serveDebugPacketFilterRules)
 	Register("debug-peer-endpoint-changes", (*Handler).serveDebugPeerEndpointChanges)
@@ -515,6 +516,22 @@ func (h *Handler) serveDebugBusQueues(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(result)
+}
+
+// serveDebugVIPFlows reports the VIP flow pin table (TS_VIP_FLOW_PIN):
+// the VIPs it knows, their owner and candidate replicas, and the pins per
+// peer. See ipnlocal/vipflow.go.
+func (h *Handler) serveDebugVIPFlows(w http.ResponseWriter, r *http.Request) {
+	if !h.PermitRead {
+		http.Error(w, "debug-vip-flows access denied", http.StatusForbidden)
+		return
+	}
+	if r.Method != httpm.GET {
+		http.Error(w, "only GET allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(h.b.VIPFlowDebugState())
 }
 
 func (h *Handler) serveDebugLog(w http.ResponseWriter, r *http.Request) {

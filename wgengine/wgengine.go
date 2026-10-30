@@ -181,8 +181,10 @@ type Engine interface {
 	InstallCaptureHook(packet.CaptureCallback)
 
 	// SetPeerByIPPacketFunc installs a callback used by wireguard-go to
-	// look up which peer should handle an outbound packet by destination IP.
-	SetPeerByIPPacketFunc(func(netip.Addr) (_ key.NodePublic, ok bool))
+	// look up which peer should handle an outbound packet. It receives the
+	// packet's source and destination addresses and the raw IP packet;
+	// most implementations use only dst.
+	SetPeerByIPPacketFunc(func(src, dst netip.Addr, pkt []byte) (_ key.NodePublic, ok bool))
 
 	// SetPeerConfigFunc installs the live source of per-peer WireGuard
 	// configuration: given a peer's public key, fn returns its current
