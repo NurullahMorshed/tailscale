@@ -102,6 +102,10 @@ func main() {
 		loginServer           = strings.TrimSuffix(defaultEnv("OPERATOR_LOGIN_SERVER", ""), "/")
 		ingressClassName      = defaultEnv("OPERATOR_INGRESS_CLASS_NAME", "tailscale")
 		operatorSAName        = defaultEnv("OPERATOR_SERVICE_ACCOUNT_NAME", "operator")
+
+		ingressUpdateStrategyRaw    = defaultEnv("PROXYGROUP_INGRESS_UPDATE_STRATEGY", "")
+		ingressTerminationGraceRaw  = defaultEnv("PROXYGROUP_INGRESS_TERMINATION_GRACE_SECONDS", "")
+		ingressTerminationGraceSecs *int64
 	)
 
 	var opts []kzap.Opts
@@ -115,6 +119,21 @@ func main() {
 	}
 	zlog := kzap.NewRaw(opts...).Sugar()
 	logf.SetLogger(zapr.NewLogger(zlog.Desugar()))
+
+	ingressUpdateStrategy, err := parseIngressUpdateStrategy(ingressUpdateStrategyRaw)
+	if err != nil {
+		zlog.Fatalf("invalid PROXYGROUP_INGRESS_UPDATE_STRATEGY: %v", err)
+	}
+	if ingressTerminationGraceRaw != "" {
+		secs, err := strconv.ParseInt(ingressTerminationGraceRaw, 10, 64)
+		if err != nil {
+			zlog.Fatalf("invalid PROXYGROUP_INGRESS_TERMINATION_GRACE_SECONDS %q: %v", ingressTerminationGraceRaw, err)
+		}
+		if secs <= 0 {
+			zlog.Fatalf("invalid PROXYGROUP_INGRESS_TERMINATION_GRACE_SECONDS %q: must be greater than 0", ingressTerminationGraceRaw)
+		}
+		ingressTerminationGraceSecs = &secs
+	}
 
 	if tsNamespace == "" {
 		const namespaceFile = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
@@ -174,7 +193,26 @@ func main() {
 		loginServer:                   loginServer,
 		ingressClassName:              ingressClassName,
 		sharedACMEAccountKey:          sharedACMEAccountKey,
+
+		ingressUpdateStrategy:                ingressUpdateStrategy,
+		ingressTerminationGracePeriodSeconds: ingressTerminationGraceSecs,
 	})
+}
+
+// parseIngressUpdateStrategy parses the PROXYGROUP_INGRESS_UPDATE_STRATEGY
+// environment variable. An empty value or "RollingUpdate" returns the empty
+// strategy type, meaning the StatefulSet's UpdateStrategy is left unset so
+// Kubernetes applies its default (RollingUpdate). "OnDelete" returns
+// appsv1.OnDeleteStatefulSetStrategyType. Any other value is an error.
+func parseIngressUpdateStrategy(s string) (appsv1.StatefulSetUpdateStrategyType, error) {
+	switch appsv1.StatefulSetUpdateStrategyType(s) {
+	case "", appsv1.RollingUpdateStatefulSetStrategyType:
+		return "", nil
+	case appsv1.OnDeleteStatefulSetStrategyType:
+		return appsv1.OnDeleteStatefulSetStrategyType, nil
+	default:
+		return "", fmt.Errorf("unsupported value %q, want one of %q, %q or empty", s, appsv1.RollingUpdateStatefulSetStrategyType, appsv1.OnDeleteStatefulSetStrategyType)
+	}
 }
 
 // initTSNet initializes the tsnet.Server and logs in to Tailscale. If CLIENT_ID
@@ -754,6 +792,9 @@ func runReconcilers(opts reconcilerOpts) {
 			reissuer:          tailscaled.NewReissuer(),
 
 			sharedACMEAccountKey: opts.sharedACMEAccountKey,
+
+			ingressUpdateStrategy:                opts.ingressUpdateStrategy,
+			ingressTerminationGracePeriodSeconds: opts.ingressTerminationGracePeriodSeconds,
 		})
 	if err != nil {
 		startlog.Fatalf("could not create ProxyGroup reconciler: %v", err)
@@ -820,6 +861,20 @@ type reconcilerOpts struct {
 	// ServiceAccount when minting tokens via the Kubernetes TokenRequest API for Tailnets that authenticate using
 	// workload identity federation.
 	operatorSAName string
+	// ingressUpdateStrategy is the StatefulSet update strategy applied to
+	// ingress ProxyGroups. The empty value leaves the StatefulSet's
+	// UpdateStrategy unset (Kubernetes defaults to RollingUpdate).
+	// appsv1.OnDeleteStatefulSetStrategyType makes the operator stop
+	// rolling ingress proxy Pods on template changes, so that a cluster
+	// can roll each replica on its own schedule. Egress and kube-apiserver
+	// ProxyGroups are not affected. Set via the
+	// PROXYGROUP_INGRESS_UPDATE_STRATEGY env var.
+	ingressUpdateStrategy appsv1.StatefulSetUpdateStrategyType
+	// ingressTerminationGracePeriodSeconds, when non-nil, is the Pod
+	// terminationGracePeriodSeconds applied to ingress ProxyGroup
+	// StatefulSets. nil leaves the Kubernetes default (30s). Set via the
+	// PROXYGROUP_INGRESS_TERMINATION_GRACE_SECONDS env var.
+	ingressTerminationGracePeriodSeconds *int64
 }
 
 func isManagedResource(o client.Object) bool {

@@ -36,6 +36,29 @@ import (
 	"tailscale.com/util/mak"
 )
 
+func TestParseIngressUpdateStrategy(t *testing.T) {
+	for _, tt := range []struct {
+		in      string
+		want    appsv1.StatefulSetUpdateStrategyType
+		wantErr bool
+	}{
+		{in: "", want: ""},
+		{in: "RollingUpdate", want: ""},
+		{in: "OnDelete", want: appsv1.OnDeleteStatefulSetStrategyType},
+		{in: "bogus", wantErr: true},
+	} {
+		t.Run(fmt.Sprintf("%q", tt.in), func(t *testing.T) {
+			got, err := parseIngressUpdateStrategy(tt.in)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("parseIngressUpdateStrategy(%q) error = %v, wantErr %v", tt.in, err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Errorf("parseIngressUpdateStrategy(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestLoadBalancerClass(t *testing.T) {
 	fc := fake.NewFakeClient()
 	ft := &fakeTSClient{}

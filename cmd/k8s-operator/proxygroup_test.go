@@ -1452,6 +1452,146 @@ func TestProxyGroupTypes(t *testing.T) {
 	})
 }
 
+// TestProxyGroupIngressUpdateStrategy verifies that the operator-wide
+// ingressUpdateStrategy and ingressTerminationGracePeriodSeconds settings are
+// applied to ingress ProxyGroup StatefulSets only, and that the zero values
+// leave every StatefulSet unchanged.
+func TestProxyGroupIngressUpdateStrategy(t *testing.T) {
+	newReconciler := func(t *testing.T, strategy appsv1.StatefulSetUpdateStrategyType, grace *int64) (*ProxyGroupReconciler, client.Client) {
+		t.Helper()
+		pc := &tsapi.ProxyClass{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "test",
+				Generation: 1,
+			},
+			Spec: tsapi.ProxyClassSpec{},
+		}
+		fc := fake.NewClientBuilder().
+			WithScheme(tsapi.GlobalScheme).
+			WithObjects(pc).
+			WithStatusSubresource(pc, &tsapi.ProxyGroup{}).
+			Build()
+		mustUpdateStatus(t, fc, "", pc.Name, func(p *tsapi.ProxyClass) {
+			p.Status.Conditions = []metav1.Condition{{
+				Type:               string(tsapi.ProxyClassReady),
+				Status:             metav1.ConditionTrue,
+				ObservedGeneration: 1,
+			}}
+		})
+		zl, _ := zap.NewDevelopment()
+		return &ProxyGroupReconciler{
+			tsNamespace:   tsNamespace,
+			tsProxyImage:  testProxyImage,
+			k8sProxyImage: testProxyImage,
+			Client:        fc,
+			log:           zl.Sugar(),
+			clients:       tsclient.NewProvider(&fakeTSClient{}),
+			clock:         tstest.NewClock(tstest.ClockOpts{}),
+			reissuer:      tailscaled.NewReissuer(),
+
+			ingressUpdateStrategy:                strategy,
+			ingressTerminationGracePeriodSeconds: grace,
+		}, fc
+	}
+
+	reconcileAndGetSTS := func(t *testing.T, r *ProxyGroupReconciler, fc client.Client, pg *tsapi.ProxyGroup) *appsv1.StatefulSet {
+		t.Helper()
+		mustCreate(t, fc, pg)
+		expectReconciled(t, r, "", pg.Name)
+		sts := &appsv1.StatefulSet{}
+		if err := fc.Get(t.Context(), client.ObjectKey{Namespace: tsNamespace, Name: pg.Name}, sts); err != nil {
+			t.Fatalf("failed to get StatefulSet: %v", err)
+		}
+		return sts
+	}
+
+	ingressPG := func(name string) *tsapi.ProxyGroup {
+		return &tsapi.ProxyGroup{
+			ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID(name + "-uid")},
+			Spec: tsapi.ProxyGroupSpec{
+				Type:     tsapi.ProxyGroupTypeIngress,
+				Replicas: new(int32(0)),
+			},
+		}
+	}
+	egressPG := func(name string) *tsapi.ProxyGroup {
+		return &tsapi.ProxyGroup{
+			ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID(name + "-uid")},
+			Spec: tsapi.ProxyGroupSpec{
+				Type:     tsapi.ProxyGroupTypeEgress,
+				Replicas: new(int32(0)),
+			},
+		}
+	}
+	apiServerPG := func(name string) *tsapi.ProxyGroup {
+		return &tsapi.ProxyGroup{
+			ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID(name + "-uid")},
+			Spec: tsapi.ProxyGroupSpec{
+				Type:     tsapi.ProxyGroupTypeKubernetesAPIServer,
+				Replicas: new(int32(0)),
+				KubeAPIServer: &tsapi.KubeAPIServerConfig{
+					Mode: new(tsapi.APIServerProxyModeNoAuth),
+				},
+			},
+		}
+	}
+
+	t.Run("on_delete_with_grace", func(t *testing.T) {
+		const grace int64 = 360
+		r, fc := newReconciler(t, appsv1.OnDeleteStatefulSetStrategyType, new(grace))
+
+		t.Run("ingress", func(t *testing.T) {
+			sts := reconcileAndGetSTS(t, r, fc, ingressPG("test-ingress"))
+			if got := sts.Spec.UpdateStrategy.Type; got != appsv1.OnDeleteStatefulSetStrategyType {
+				t.Errorf("ingress StatefulSet UpdateStrategy.Type = %q, want %q", got, appsv1.OnDeleteStatefulSetStrategyType)
+			}
+			if sts.Spec.UpdateStrategy.RollingUpdate != nil {
+				t.Errorf("ingress StatefulSet UpdateStrategy.RollingUpdate = %v, want nil", sts.Spec.UpdateStrategy.RollingUpdate)
+			}
+			got := sts.Spec.Template.Spec.TerminationGracePeriodSeconds
+			if got == nil || *got != grace {
+				t.Errorf("ingress StatefulSet TerminationGracePeriodSeconds = %v, want %d", got, grace)
+			}
+		})
+
+		t.Run("egress", func(t *testing.T) {
+			sts := reconcileAndGetSTS(t, r, fc, egressPG("test-egress"))
+			if got := sts.Spec.UpdateStrategy.Type; got != "" {
+				t.Errorf("egress StatefulSet UpdateStrategy.Type = %q, want empty (RollingUpdate default)", got)
+			}
+			if got := sts.Spec.Template.Spec.TerminationGracePeriodSeconds; got != nil {
+				t.Errorf("egress StatefulSet TerminationGracePeriodSeconds = %d, want nil", *got)
+			}
+			if !slices.ContainsFunc(sts.Spec.Template.Spec.ReadinessGates, func(g corev1.PodReadinessGate) bool {
+				return g.ConditionType == tsEgressReadinessGate
+			}) {
+				t.Errorf("egress StatefulSet lost readiness gate %q, got %v", tsEgressReadinessGate, sts.Spec.Template.Spec.ReadinessGates)
+			}
+		})
+
+		t.Run("kube_apiserver", func(t *testing.T) {
+			sts := reconcileAndGetSTS(t, r, fc, apiServerPG("test-k8s-apiserver"))
+			if got := sts.Spec.UpdateStrategy.Type; got != "" {
+				t.Errorf("kube-apiserver StatefulSet UpdateStrategy.Type = %q, want empty (RollingUpdate default)", got)
+			}
+			if got := sts.Spec.Template.Spec.TerminationGracePeriodSeconds; got != nil {
+				t.Errorf("kube-apiserver StatefulSet TerminationGracePeriodSeconds = %d, want nil", *got)
+			}
+		})
+	})
+
+	t.Run("defaults_unset", func(t *testing.T) {
+		r, fc := newReconciler(t, "", nil)
+		sts := reconcileAndGetSTS(t, r, fc, ingressPG("test-ingress-default"))
+		if got := sts.Spec.UpdateStrategy.Type; got != "" {
+			t.Errorf("ingress StatefulSet UpdateStrategy.Type = %q, want empty", got)
+		}
+		if got := sts.Spec.Template.Spec.TerminationGracePeriodSeconds; got != nil {
+			t.Errorf("ingress StatefulSet TerminationGracePeriodSeconds = %d, want nil", *got)
+		}
+	})
+}
+
 func TestKubeAPIServerStatusConditionFlow(t *testing.T) {
 	pg := &tsapi.ProxyGroup{
 		ObjectMeta: metav1.ObjectMeta{

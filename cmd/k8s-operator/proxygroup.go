@@ -109,6 +109,18 @@ type ProxyGroupReconciler struct {
 	// only ProxyGroups annotated with tailscale.com/share-acme-account=true
 	// use it.
 	sharedACMEAccountKey bool
+
+	// ingressUpdateStrategy and ingressTerminationGracePeriodSeconds are
+	// applied to ProxyGroupTypeIngress StatefulSets only. The zero values
+	// leave the StatefulSet exactly as pgStatefulSet produces it.
+	//
+	// Egress groups keep RollingUpdate: their readiness gate (see
+	// proxygroup_specs.go) is what makes a rolling update safe for them,
+	// and OnDelete would leave cluster egress traffic pinned to stale Pods
+	// until someone deletes them by hand. kube-apiserver groups are left
+	// untouched.
+	ingressUpdateStrategy                appsv1.StatefulSetUpdateStrategyType
+	ingressTerminationGracePeriodSeconds *int64
 }
 
 func (r *ProxyGroupReconciler) logger(name string) *zap.SugaredLogger {
@@ -438,6 +450,24 @@ func (r *ProxyGroupReconciler) maybeProvision(ctx context.Context, tsClient tscl
 		proxyType: string(pg.Spec.Type),
 	}
 	ss = applyProxyClassToStatefulSet(proxyClass, ss, cfg, logger)
+
+	if pg.Spec.Type == tsapi.ProxyGroupTypeIngress {
+		if r.ingressUpdateStrategy == appsv1.OnDeleteStatefulSetStrategyType {
+			// With OnDelete the StatefulSet controller stops recreating
+			// Pods when the template changes; a replica only picks up the
+			// new template once its Pod is deleted. The controller applies
+			// a strategy change and a template change arriving in the same
+			// Update atomically, so switching a live group to OnDelete in
+			// the same operator release that changes the template rolls
+			// nothing.
+			ss.Spec.UpdateStrategy = appsv1.StatefulSetUpdateStrategy{
+				Type: appsv1.OnDeleteStatefulSetStrategyType,
+			}
+		}
+		if r.ingressTerminationGracePeriodSeconds != nil {
+			ss.Spec.Template.Spec.TerminationGracePeriodSeconds = new(*r.ingressTerminationGracePeriodSeconds)
+		}
+	}
 
 	if _, err := createOrUpdate(ctx, r.Client, r.tsNamespace, ss, func(s *appsv1.StatefulSet) {
 		s.Spec = ss.Spec
