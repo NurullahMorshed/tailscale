@@ -82,6 +82,10 @@ type settings struct {
 	DebugAddrPort         string
 	EgressProxiesCfgPath  string
 	IngressProxiesCfgPath string
+	// IngressDeferAdvertise, if this is an ingress ProxyGroup proxy, holds
+	// back the advertisement of the Tailscale Services listed in the
+	// tailscaled config file until the DNAT rules for them are installed.
+	IngressDeferAdvertise bool
 	// CertShareMode is set for Kubernetes Pods running cert share mode.
 	// Possible values are empty (containerboot doesn't run any certs
 	// logic),  'ro' (for Pods that shold never attempt to issue/renew
@@ -136,6 +140,7 @@ func configFromEnv() (*settings, error) {
 		DebugAddrPort:                         os.Getenv("TS_DEBUG_ADDR_PORT"),
 		EgressProxiesCfgPath:                  os.Getenv("TS_EGRESS_PROXIES_CONFIG_PATH"),
 		IngressProxiesCfgPath:                 os.Getenv("TS_INGRESS_PROXIES_CONFIG_PATH"),
+		IngressDeferAdvertise:                 def.Bool(os.Getenv("TS_INGRESS_DEFER_ADVERTISE"), true),
 		PodUID:                                os.Getenv("POD_UID"),
 		BootCtxTimeout:                        def.Duration(os.Getenv("TS_BOOT_TIMEOUT"), 60*time.Second),
 	}

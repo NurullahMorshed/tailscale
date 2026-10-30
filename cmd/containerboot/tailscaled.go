@@ -197,7 +197,10 @@ func tailscaleSet(ctx context.Context, cfg *settings) error {
 	return nil
 }
 
-func watchTailscaledConfigChanges(ctx context.Context, path string, lc *local.Client, errCh chan<- error) {
+// watchTailscaledConfigChanges watches the tailscaled config file at path and
+// has tailscaled reload it when it changes. If onReload is non-nil, it is
+// called after every successful reload, with the context of the watch.
+func watchTailscaledConfigChanges(ctx context.Context, path string, lc *local.Client, errCh chan<- error, onReload func(context.Context)) {
 	var (
 		tickChan          <-chan time.Time
 		eventChan         <-chan fsnotify.Event
@@ -265,6 +268,9 @@ func watchTailscaledConfigChanges(ctx context.Context, path string, lc *local.Cl
 		}
 		if ok {
 			log.Printf("tailscaled config watch: config was reloaded")
+			if onReload != nil {
+				onReload(ctx)
+			}
 		}
 	}
 }
