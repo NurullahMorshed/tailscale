@@ -626,6 +626,9 @@ func pgOwnerReference(owner *tsapi.ProxyGroup) []metav1.OwnerReference {
 }
 
 func pgReplicas(pg *tsapi.ProxyGroup) int32 {
+	if n, ok := pgNodeReplicas(pg); ok {
+		return n
+	}
 	if pg.Spec.Replicas != nil {
 		return *pg.Spec.Replicas
 	}

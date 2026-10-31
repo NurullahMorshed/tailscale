@@ -1081,6 +1081,11 @@ func nodeHandlerForProxyGroup(cl client.Client, defaultProxyClass string, logger
 
 		reqs := make([]reconcile.Request, 0)
 		for _, pg := range pgList.Items {
+			if pgPerNode(&pg) {
+				// Any node change can change a per-node group's size.
+				reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&pg)})
+				continue
+			}
 			if pg.Spec.ProxyClass == "" && defaultProxyClass == "" {
 				continue
 			}

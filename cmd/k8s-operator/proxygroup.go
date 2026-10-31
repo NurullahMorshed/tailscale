@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	dockerref "github.com/distribution/reference"
 	"go.uber.org/zap"
@@ -121,6 +122,10 @@ type ProxyGroupReconciler struct {
 	// untouched.
 	ingressUpdateStrategy                appsv1.StatefulSetUpdateStrategyType
 	ingressTerminationGracePeriodSeconds *int64
+
+	// perNodeShrinkSince is when each per-node ProxyGroup first had fewer
+	// eligible nodes than replicas; see proxygroup_pernode.go. Protected by mu.
+	perNodeShrinkSince map[string]time.Time
 }
 
 func (r *ProxyGroupReconciler) logger(name string) *zap.SugaredLogger {
@@ -178,9 +183,16 @@ func (r *ProxyGroupReconciler) Reconcile(ctx context.Context, req reconcile.Requ
 		return reconcile.Result{}, nil
 	}
 
+	var requeue time.Duration
+	if pgPerNode(pg) {
+		if requeue, err = r.ensureNodeReplicas(ctx, pg, logger); err != nil {
+			return reconcile.Result{}, err
+		}
+	}
+
 	oldPGStatus := pg.Status.DeepCopy()
 	staticEndpoints, nrr, err := r.reconcilePG(ctx, tsClient, pg, logger)
-	return reconcile.Result{}, errors.Join(err, r.maybeUpdateStatus(ctx, logger, pg, oldPGStatus, nrr, staticEndpoints))
+	return reconcile.Result{RequeueAfter: requeue}, errors.Join(err, r.maybeUpdateStatus(ctx, logger, pg, oldPGStatus, nrr, staticEndpoints))
 }
 
 // reconcilePG handles all reconciliation of a ProxyGroup that is not marked
@@ -450,6 +462,9 @@ func (r *ProxyGroupReconciler) maybeProvision(ctx context.Context, tsClient tscl
 		proxyType: string(pg.Spec.Type),
 	}
 	ss = applyProxyClassToStatefulSet(proxyClass, ss, cfg, logger)
+	if pgPerNode(pg) {
+		applyPerNodeAntiAffinity(ss, pg)
+	}
 
 	if pg.Spec.Type == tsapi.ProxyGroupTypeIngress {
 		if r.ingressUpdateStrategy == appsv1.OnDeleteStatefulSetStrategyType {
