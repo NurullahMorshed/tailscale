@@ -28,7 +28,16 @@ package ipnlocal
 // ("<vip-or-name>=<hostname>,<hostname>;..."). A candidate is only used while
 // it is online.
 //
-// A replica that is shutting down marks its Hostinfo.App with
+// A replica that serves Services marks its Hostinfo.App with
+// vipServiceSetAppMarker and a hash of the Services it both advertises and
+// hosts according to control (updateVIPServiceSetLocked). A replica other than
+// the owner takes new flows only while its hash equals the owner's, so a
+// replica that is online but not yet forwarding (still starting, its rules
+// not installed, or behind on a newly added Service) gets no new flows. A
+// replica without the marker (a stock image) is never sent new flows unless it
+// is the owner, so pinning against a stock group only keeps flows in place.
+//
+// A replica that is shutting down also marks its Hostinfo.App with
 // vipDrainingAppSuffix (SetVIPDraining). Clients then send it no new flows but
 // keep its existing ones and keep accepting its return packets, so it can
 // drain. The Hostinfo.App of peers is the one replica-level signal control
@@ -39,6 +48,7 @@ package ipnlocal
 // is still accepted after it stops advertising (see addStickyServiceIPsLocked).
 
 import (
+	"fmt"
 	"hash/fnv"
 	"net/netip"
 	"slices"
@@ -49,6 +59,7 @@ import (
 
 	"go4.org/netipx"
 	"tailscale.com/envknob"
+	"tailscale.com/ipn"
 	"tailscale.com/net/flowtrack"
 	"tailscale.com/net/packet"
 	"tailscale.com/net/tsaddr"
@@ -69,6 +80,10 @@ var (
 // vipDrainingAppSuffix marks the Hostinfo.App of a Service host that is
 // draining: clients stop sending it new flows (see SetVIPDraining).
 const vipDrainingAppSuffix = "+draining"
+
+// vipServiceSetAppMarker precedes the hash of the Services a replica serves in
+// its Hostinfo.App: "<app>+svc.<hash>[+draining]".
+const vipServiceSetAppMarker = "+svc."
 
 const (
 	// vipFlowIdleTTL is how long a pin outlives the last packet seen on
@@ -102,7 +117,7 @@ type vipFlowPin struct {
 // vipCandidates is the set of peers that may receive a new flow for one VIP.
 type vipCandidates struct {
 	owner key.NodePublic   // the peer control currently maps the VIP to
-	peers []key.NodePublic // replicas that take new flows: online, not draining, sorted
+	peers []key.NodePublic // replicas that take new flows: online, serving the owner's Services, not draining, sorted
 }
 
 // pick chooses the candidate for a new flow by hashing its tuple. With no
@@ -371,10 +386,12 @@ func (t *vipFlowTable) rebuild(src vipPeerSource) (changed []key.NodePublic) {
 				}
 			}
 		}
+		fromStatic := map[key.NodePublic]bool{}
 		for _, name := range static[vip.String()] {
 			if nid, ok := src.NodeByName(name); ok {
 				if p, ok := byID[nid]; ok && online(p) {
 					cands[p.Key()] = p
+					fromStatic[p.Key()] = true
 				}
 			}
 		}
@@ -386,19 +403,27 @@ func (t *vipFlowTable) rebuild(src vipPeerSource) (changed []key.NodePublic) {
 				if nid, ok := src.NodeByName(h); ok {
 					if p, ok := byID[nid]; ok && online(p) {
 						cands[p.Key()] = p
+						fromStatic[p.Key()] = true
 					}
 				}
 			}
 		}
+		_, ownerSet, _ := vipAppMarkers(owner.Hostinfo().App())
 		c := &vipCandidates{owner: owner.Key()}
 		pfx := netip.PrefixFrom(vip, vip.BitLen())
 		for k, p := range cands {
-			// Every replica may source the VIP, so a draining one's return
-			// packets for its pinned flows are still accepted; only
-			// replicas that are not draining take new flows.
+			// Every replica may source the VIP, so return packets of flows
+			// pinned to a draining or not-yet-serving one are still
+			// accepted. Only replicas that are not draining take new flows,
+			// and besides the owner and the static override only those
+			// that announce serving the same Services as the owner.
 			snap.peerVIPs[k] = append(snap.peerVIPs[k], pfx)
 			snap.names[k] = p.Hostinfo().Hostname()
-			if !vipDraining(p) {
+			_, set, draining := vipAppMarkers(p.Hostinfo().App())
+			if draining {
+				continue
+			}
+			if k == owner.Key() || fromStatic[k] || (set != "" && set == ownerSet) {
 				c.peers = append(c.peers, k)
 			}
 		}
@@ -543,15 +568,90 @@ func tupleOf(p packet.Parsed) flowtrack.Tuple {
 	return flowtrack.MakeTuple(ipproto.TCP, p.Src, p.Dst)
 }
 
-// vipDraining reports whether peer p has announced it is draining.
-func vipDraining(p tailcfg.NodeView) bool {
-	return strings.HasSuffix(p.Hostinfo().App(), vipDrainingAppSuffix)
+// vipAppMarkers splits a Hostinfo.App into the app the host was started
+// with, the hash of the Services it serves (empty without the marker), and
+// whether it is draining.
+func vipAppMarkers(app string) (base, serviceSet string, draining bool) {
+	app, draining = strings.CutSuffix(app, vipDrainingAppSuffix)
+	if i := strings.LastIndex(app, vipServiceSetAppMarker); i >= 0 {
+		return app[:i], app[i+len(vipServiceSetAppMarker):], draining
+	}
+	return app, "", draining
 }
 
-// vipBaseApp strips the draining marker, so a draining replica still matches
-// its siblings.
+// vipMarkedApp is the inverse of vipAppMarkers.
+func vipMarkedApp(base, serviceSet string, draining bool) string {
+	if serviceSet != "" {
+		base += vipServiceSetAppMarker + serviceSet
+	}
+	if draining {
+		base += vipDrainingAppSuffix
+	}
+	return base
+}
+
+// vipBaseApp strips the markers, so a replica still matches its siblings
+// whatever it is serving and whether or not it is draining.
 func vipBaseApp(app string) string {
-	return strings.TrimSuffix(app, vipDrainingAppSuffix)
+	base, _, _ := vipAppMarkers(app)
+	return base
+}
+
+// vipHostedServiceSet hashes the names of the Services this node advertises
+// and control has made it a host of (the ServiceHost capability, which is
+// also what lets its packet filter accept the Services' traffic). It is empty
+// when there are none. An ingress proxy withholds its advertisement until its
+// forwarding rules exist (containerboot's TS_INGRESS_DEFER_ADVERTISE), so a
+// non-empty set means the node forwards those Services.
+func vipHostedServiceSet(advertised []string, self tailcfg.NodeView) string {
+	if len(advertised) == 0 || !self.Valid() {
+		return ""
+	}
+	hosted, err := tailcfg.UnmarshalNodeCapViewJSON[tailcfg.ServiceIPMappings](self.CapMap(), nodecap.ServiceHost)
+	if err != nil {
+		return ""
+	}
+	var names []string
+	for _, name := range advertised {
+		for _, sm := range hosted {
+			if len(sm[tailcfg.ServiceName(name)]) > 0 {
+				names = append(names, name)
+				break
+			}
+		}
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	slices.Sort(names)
+	names = slices.Compact(names)
+	h := fnv.New32a()
+	h.Write([]byte(strings.Join(names, ",")))
+	return fmt.Sprintf("%08x", h.Sum32())
+}
+
+// updateVIPServiceSetLocked recomputes the Services this node serves after a
+// prefs or netmap change and sends control a new Hostinfo when the set
+// changed. While draining the last set is kept: the replica unadvertises as
+// part of draining, and its siblings must still match the owner's set to take
+// the new flows it no longer gets.
+//
+// b.mu must be held.
+func (b *LocalBackend) updateVIPServiceSetLocked(prefs ipn.PrefsView, self tailcfg.NodeView) {
+	var advertised []string
+	if prefs.Valid() {
+		advertised = prefs.AdvertiseServices().AsSlice()
+	}
+	set := vipHostedServiceSet(advertised, self)
+	if set == "" && b.vipDraining.Load() {
+		return
+	}
+	if set == b.vipServiceSet {
+		return
+	}
+	b.logf("VIP service set: %q -> %q", b.vipServiceSet, set)
+	b.vipServiceSet = set
+	b.doSetHostinfoFilterServicesLocked()
 }
 
 // SetVIPDraining marks (or unmarks) this node as a draining Tailscale Service

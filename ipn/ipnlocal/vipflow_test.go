@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"tailscale.com/ipn"
 	"tailscale.com/net/packet"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
@@ -114,15 +115,19 @@ var (
 	vipTestOther = netip.MustParseAddr("100.107.232.254")
 )
 
+const vipTestServiceSet = "1234abcd"
+
 func newVIPTestNodes() (replica0, replica1, replica2, other, client vipTestNode) {
 	mk := func(id tailcfg.NodeID, host, app string, tags []string, addr string) vipTestNode {
 		return vipTestNode{id: id, key: key.NewNode().Public(), hostname: host, app: app, tags: tags, addr: netip.MustParseAddr(addr)}
 	}
 	tags := []string{"tag:k8s-example"}
-	replica0 = mk(1, "ts-ingress-example-0", "k8s-operator-proxygroup-ingress", tags, "100.64.0.1")
-	replica1 = mk(2, "ts-ingress-example-1", "k8s-operator-proxygroup-ingress", tags, "100.64.0.2")
-	replica2 = mk(3, "ts-ingress-example-2", "k8s-operator-proxygroup-ingress", tags, "100.64.0.3")
-	other = mk(4, "ts-ingress-other-0", "k8s-operator-proxygroup-ingress", tags, "100.64.0.4")
+	// Replicas of one group serve the same Services, so they announce the same set.
+	serving := vipMarkedApp("k8s-operator-proxygroup-ingress", vipTestServiceSet, false)
+	replica0 = mk(1, "ts-ingress-example-0", serving, tags, "100.64.0.1")
+	replica1 = mk(2, "ts-ingress-example-1", serving, tags, "100.64.0.2")
+	replica2 = mk(3, "ts-ingress-example-2", serving, tags, "100.64.0.3")
+	other = mk(4, "ts-ingress-other-0", vipMarkedApp("k8s-operator-proxygroup-ingress", "0badf00d", false), tags, "100.64.0.4")
 	client = mk(5, "laptop-0", "", nil, "100.64.0.9")
 	return
 }
@@ -426,5 +431,137 @@ func TestStickyServiceIPs(t *testing.T) {
 	// the IP stays local until the process exits.
 	if !local(b, selfWith()).Contains(vip) {
 		t.Fatal("a Service IP hosted earlier must stay local after the node stops hosting it")
+	}
+}
+
+func TestVIPAppMarkers(t *testing.T) {
+	for _, tc := range []struct {
+		app      string
+		base     string
+		set      string
+		draining bool
+	}{
+		{"k8s-operator-proxygroup-ingress", "k8s-operator-proxygroup-ingress", "", false},
+		{"k8s-operator-proxygroup-ingress+draining", "k8s-operator-proxygroup-ingress", "", true},
+		{"k8s-operator-proxygroup-ingress+svc.1234abcd", "k8s-operator-proxygroup-ingress", "1234abcd", false},
+		{"k8s-operator-proxygroup-ingress+svc.1234abcd+draining", "k8s-operator-proxygroup-ingress", "1234abcd", true},
+		{"", "", "", false},
+	} {
+		base, set, draining := vipAppMarkers(tc.app)
+		if base != tc.base || set != tc.set || draining != tc.draining {
+			t.Errorf("vipAppMarkers(%q) = %q, %q, %v; want %q, %q, %v", tc.app, base, set, draining, tc.base, tc.set, tc.draining)
+		}
+		if got := vipMarkedApp(base, set, draining); got != tc.app {
+			t.Errorf("vipMarkedApp round trip of %q = %q", tc.app, got)
+		}
+	}
+}
+
+func TestVIPHostedServiceSet(t *testing.T) {
+	self := func(services ...string) tailcfg.NodeView {
+		m := tailcfg.ServiceIPMappings{}
+		for _, s := range services {
+			m[tailcfg.ServiceName(s)] = []netip.Addr{netip.MustParseAddr("100.100.0.1")}
+		}
+		j, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return (&tailcfg.Node{CapMap: tailcfg.NodeCapMap{nodecap.ServiceHost: []tailcfg.RawMessage{tailcfg.RawMessage(j)}}}).View()
+	}
+	if got := vipHostedServiceSet(nil, self("svc:a")); got != "" {
+		t.Errorf("not advertising: got %q, want empty", got)
+	}
+	if got := vipHostedServiceSet([]string{"svc:a"}, self()); got != "" {
+		t.Errorf("advertised but not yet a host: got %q, want empty", got)
+	}
+	ab := vipHostedServiceSet([]string{"svc:b", "svc:a"}, self("svc:a", "svc:b"))
+	if ab == "" || ab != vipHostedServiceSet([]string{"svc:a", "svc:b"}, self("svc:b", "svc:a")) {
+		t.Errorf("set must not depend on order: %q", ab)
+	}
+	if a := vipHostedServiceSet([]string{"svc:a", "svc:b"}, self("svc:a")); a == "" || a == ab {
+		t.Errorf("a replica not yet hosting svc:b must announce a different set: %q vs %q", a, ab)
+	}
+}
+
+func TestVIPFlowNewFlowsOnlyToServingReplicas(t *testing.T) {
+	r0, r1, _, _, client := newVIPTestNodes()
+	r0.vips = []netip.Addr{vipTestVIP}
+	base := vipBaseApp(r0.app)
+	src := &vipTestSource{}
+	tbl := newVIPFlowTable(logger.Discard, time.Now)
+	candidates := func() []key.NodePublic {
+		src.peers = []tailcfg.NodeView{r0.view(), r1.view(), client.view()}
+		tbl.rebuild(src)
+		snap := tbl.snap.Load()
+		if !slices.Contains(snap.peerVIPs[r1.key], netip.PrefixFrom(vipTestVIP, 32)) {
+			t.Error("replica1 must stay allowed to source the VIP, or flows pinned to it break")
+		}
+		return snap.byVIP[vipTestVIP].peers
+	}
+	both := []key.NodePublic{r0.key, r1.key}
+	slices.SortFunc(both, func(a, b key.NodePublic) int { return a.Compare(b) })
+
+	// replica1 is online but not serving yet (starting, rules not installed).
+	r1.app = base
+	if got := candidates(); !slices.Equal(got, []key.NodePublic{r0.key}) {
+		t.Errorf("replica1 without the marker: candidates %v, want the owner only", got)
+	}
+	for port := uint16(40000); port < 40064; port++ {
+		if k, _ := tbl.lookup(vipTestVIP, tcp4(client.addr, vipTestVIP, port, 80, packet.TCPSyn)); k != r0.key {
+			t.Fatalf("new flow went to a replica that is not serving yet (port %d)", port)
+		}
+	}
+
+	// replica1 serves a different set (behind on a newly added Service).
+	r1.app = vipMarkedApp(base, "0badf00d", false)
+	if got := candidates(); !slices.Equal(got, []key.NodePublic{r0.key}) {
+		t.Errorf("replica1 serving another set: candidates %v, want the owner only", got)
+	}
+
+	// replica1 serves what the owner serves.
+	r1.app = vipMarkedApp(base, vipTestServiceSet, false)
+	if got := candidates(); !slices.Equal(got, both) {
+		t.Errorf("replica1 serving the owner's set: candidates %v, want both", got)
+	}
+
+	// A stock owner announces nothing: no flows are spread to its siblings.
+	r0.app = base
+	if got := candidates(); !slices.Equal(got, []key.NodePublic{r0.key}) {
+		t.Errorf("owner without the marker: candidates %v, want the owner only", got)
+	}
+
+	// A draining owner keeps its set, so its serving sibling takes the new flows.
+	r0.app = vipMarkedApp(base, vipTestServiceSet, true)
+	if got := candidates(); !slices.Equal(got, []key.NodePublic{r1.key}) {
+		t.Errorf("owner draining: candidates %v, want replica1", got)
+	}
+}
+
+func TestUpdateVIPServiceSetKeptWhileDraining(t *testing.T) {
+	m := tailcfg.ServiceIPMappings{"svc:a": {netip.MustParseAddr("100.100.0.1")}}
+	j, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	self := (&tailcfg.Node{CapMap: tailcfg.NodeCapMap{nodecap.ServiceHost: []tailcfg.RawMessage{tailcfg.RawMessage(j)}}}).View()
+	advertising := (&ipn.Prefs{AdvertiseServices: []string{"svc:a"}}).View()
+	unadvertised := (&ipn.Prefs{}).View()
+
+	b := &LocalBackend{logf: t.Logf}
+	b.updateVIPServiceSetLocked(advertising, self)
+	set := b.vipServiceSet
+	if set == "" {
+		t.Fatal("an advertised, hosted Service should produce a set")
+	}
+	b.vipDraining.Store(true)
+	b.updateVIPServiceSetLocked(unadvertised, self)
+	if b.vipServiceSet != set {
+		t.Errorf("draining replica dropped its set: %q, want %q", b.vipServiceSet, set)
+	}
+	b.vipDraining.Store(false)
+	b.updateVIPServiceSetLocked(unadvertised, self)
+	if b.vipServiceSet != "" {
+		t.Errorf("unadvertised replica that is not draining kept its set %q", b.vipServiceSet)
 	}
 }

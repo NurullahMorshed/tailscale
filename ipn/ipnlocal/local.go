@@ -260,6 +260,7 @@ type LocalBackend struct {
 	e                        wgengine.Engine     // non-nil; TODO(bradfitz): remove; use sys
 	vipFlows                 *vipFlowTable       // non-nil when TS_VIP_FLOW_PIN is set; see vipflow.go
 	vipDraining              atomic.Bool         // this node is a draining Tailscale Service host; see vipflow.go
+	vipServiceSet            string              // hash of the Services this node serves, published in Hostinfo.App; b.mu; see vipflow.go
 	stickyServiceIPs         map[netip.Addr]bool // with TS_SERVICE_IP_STICKY, every Service IP hosted so far; b.mu
 	store                    ipn.StateStore      // non-nil; TODO(bradfitz): remove; use sys
 	dialer                   *tsdial.Dialer      // non-nil; TODO(bradfitz): remove; use sys
@@ -3472,6 +3473,7 @@ func (b *LocalBackend) updateFilterLocked(prefs ipn.PrefsView) {
 		}
 		b.addStickyServiceIPsLocked(&localNetsB, netMap.SelfNode)
 	}
+	b.updateVIPServiceSetLocked(prefs, cn.Self())
 	if prefs.Valid() {
 		if buildfeatures.HasAdvertiseRoutes {
 			for _, r := range prefs.AdvertiseRoutes().All() {
@@ -5809,9 +5811,7 @@ func (b *LocalBackend) hostInfoWithServicesLocked() *tailcfg.Hostinfo {
 	c := len(hi.Services)
 	hi.Services = append(hi.Services[:c:c], peerAPIServices...)
 	hi.PushDeviceToken = b.pushDeviceToken.Load()
-	if b.vipDraining.Load() && !strings.HasSuffix(hi.App, vipDrainingAppSuffix) {
-		hi.App += vipDrainingAppSuffix
-	}
+	hi.App = vipMarkedApp(hi.App, b.vipServiceSet, b.vipDraining.Load())
 
 	// Compare the expected ports from peerAPIServices to the actual ports in hi.Services.
 	expectedPorts := extractPeerAPIPorts(peerAPIServices)
