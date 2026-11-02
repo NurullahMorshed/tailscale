@@ -355,7 +355,9 @@ func (i *iptablesRunner) ClampMSSToPMTU(tun string, addr netip.Addr) error {
 func (i *iptablesRunner) AddTCPResetRule(tun string) error {
 	for _, ipt := range i.getTables() {
 		for _, dir := range []string{"-o", "-i"} {
-			args := []string{dir, tun, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"}
+			// Never a RST: tailscaled's TCP reset mode injects RSTs on tun,
+			// and a REJECT of one is a silent drop.
+			args := []string{dir, tun, "-p", "tcp", "--tcp-flags", "RST", "NONE", "-j", "REJECT", "--reject-with", "tcp-reset"}
 			if err := ipt.Insert("filter", "FORWARD", 1, args...); err != nil {
 				return fmt.Errorf("adding %v in filter/FORWARD: %w", args, err)
 			}
@@ -372,7 +374,8 @@ func (i *iptablesRunner) AddTCPResetRule(tun string) error {
 // hanging. The destination is already DNATed in FORWARD, so the rule matches on
 // the interface rather than on any Tailscale Service IP.
 func (i *iptablesRunner) AddInboundTCPResetRule(tun string) error {
-	args := []string{"-i", tun, "-p", "tcp", "-m", "conntrack", "--ctstate", "ESTABLISHED", "-j", "REJECT", "--reject-with", "tcp-reset"}
+	// Never a RST, as in AddTCPResetRule.
+	args := []string{"-i", tun, "-p", "tcp", "--tcp-flags", "RST", "NONE", "-m", "conntrack", "--ctstate", "ESTABLISHED", "-j", "REJECT", "--reject-with", "tcp-reset"}
 	for _, ipt := range i.getTables() {
 		if err := ipt.Insert("filter", "FORWARD", 1, args...); err != nil {
 			return fmt.Errorf("adding %v in filter/FORWARD: %w", args, err)
