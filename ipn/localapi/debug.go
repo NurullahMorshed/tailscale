@@ -44,6 +44,7 @@ func init() {
 	Register("debug-log", (*Handler).serveDebugLog)
 	Register("debug-vip-flows", (*Handler).serveDebugVIPFlows)
 	Register("vip-draining", (*Handler).serveVIPDraining)
+	Register("tcp-reset-mode", (*Handler).serveTCPResetMode)
 	Register("debug-packet-filter-matches", (*Handler).serveDebugPacketFilterMatches)
 	Register("debug-packet-filter-rules", (*Handler).serveDebugPacketFilterRules)
 	Register("debug-peer-endpoint-changes", (*Handler).serveDebugPeerEndpointChanges)
@@ -553,6 +554,31 @@ func (h *Handler) serveVIPDraining(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.b.SetVIPDraining(draining)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// serveTCPResetMode turns the tun device's TCP reset mode on (?enabled=true)
+// or off: while on, every forwarded TCP segment is replaced by a RST to its
+// destination. A proxy turns it on as it shuts down. See
+// tstun.Wrapper.SetTCPResetMode.
+func (h *Handler) serveTCPResetMode(w http.ResponseWriter, r *http.Request) {
+	if !h.PermitWrite {
+		http.Error(w, "tcp-reset-mode access denied", http.StatusForbidden)
+		return
+	}
+	if r.Method != httpm.POST {
+		http.Error(w, "only POST allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	on, err := strconv.ParseBool(r.FormValue("enabled"))
+	if err != nil {
+		http.Error(w, "enabled must be true or false", http.StatusBadRequest)
+		return
+	}
+	if err := h.b.SetTCPResetMode(on); err != nil {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 

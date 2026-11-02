@@ -16,10 +16,8 @@ import (
 	"time"
 
 	"tailscale.com/ipn"
-	"tailscale.com/net/flowtrack"
 	"tailscale.com/net/packet"
 	"tailscale.com/tailcfg"
-	"tailscale.com/types/ipproto"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
 )
@@ -623,43 +621,6 @@ func tcp4Ack(src, dst netip.Addr, sport, dport uint16, flags packet.TCPFlag, ack
 	b := tcp4(src, dst, sport, dport, flags)
 	binary.BigEndian.PutUint32(b[28:], ack)
 	return b
-}
-
-func TestTCPResetToClient(t *testing.T) {
-	client, vip := netip.MustParseAddr("100.64.0.9"), netip.MustParseAddr("100.100.0.1")
-	var p packet.Parsed
-	p.Decode(tcp4(client, vip, 40000, 80, packet.TCPAck))
-	rst := tcpResetToClient(tupleOf(p), 0xdeadbeef)
-	var r packet.Parsed
-	r.Decode(rst)
-	if r.Src != netip.AddrPortFrom(vip, 80) || r.Dst != netip.AddrPortFrom(client, 40000) {
-		t.Fatalf("reset goes %v -> %v, want the VIP back to the client", r.Src, r.Dst)
-	}
-	if r.TCPFlags != packet.TCPRst {
-		t.Errorf("flags = %v, want RST only", r.TCPFlags)
-	}
-	if got := binary.BigEndian.Uint32(rst[24:28]); got != 0xdeadbeef {
-		t.Errorf("seq = %#x, want the client's ACK number", got)
-	}
-	if fold16(sum16(0, rst[:20])) != 0xffff {
-		t.Error("bad IPv4 header checksum")
-	}
-	pseudo := sum16(sum16(0, vip.AsSlice()), client.AsSlice()) + 6 + 20
-	if fold16(sum16(pseudo, rst[20:])) != 0xffff {
-		t.Error("bad TCP checksum")
-	}
-
-	c6, v6 := netip.MustParseAddr("fd7a:115c:a1e0::9"), netip.MustParseAddr("fd7a:115c:a1e0::3c2b:c47e")
-	t6 := flowtrack.MakeTuple(ipproto.TCP, netip.AddrPortFrom(c6, 40001), netip.AddrPortFrom(v6, 80))
-	rst6 := tcpResetToClient(t6, 7)
-	r.Decode(rst6)
-	if r.Src != netip.AddrPortFrom(v6, 80) || r.Dst != netip.AddrPortFrom(c6, 40001) || r.TCPFlags != packet.TCPRst {
-		t.Fatalf("IPv6 reset: %v -> %v flags %v", r.Src, r.Dst, r.TCPFlags)
-	}
-	pseudo6 := sum16(sum16(0, v6.AsSlice()), c6.AsSlice()) + 6 + 20
-	if fold16(sum16(pseudo6, rst6[40:])) != 0xffff {
-		t.Error("bad IPv6 TCP checksum")
-	}
 }
 
 func TestVIPFlowResetsFlowsOfLostReplica(t *testing.T) {

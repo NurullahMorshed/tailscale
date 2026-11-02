@@ -91,6 +91,9 @@ type ingressProxy struct {
 	// remaining forwarded connections reset, so that their clients receive
 	// the RST. 0 disables the reset.
 	resetHold time.Duration
+	// tcpResetMode turns on tailscaled's TCP reset mode for the reset step,
+	// which reaches clients that are only receiving; nil skips it.
+	tcpResetMode func(context.Context) error
 	// conntrackPath is the conntrack table that forwarded connections are
 	// counted in.
 	conntrackPath string
@@ -353,6 +356,15 @@ func (p *ingressProxy) resetForwardedConnections() {
 		log.Printf("ingress proxy: error adding TCP reset rule, in-flight connections will time out on the client side instead: %v", err)
 		return
 	}
+	// The rule answers what clients send; reset mode also reaches clients
+	// that are only receiving (a stream from the backend).
+	if p.tcpResetMode != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := p.tcpResetMode(ctx); err != nil {
+			log.Printf("ingress proxy: error turning on TCP reset mode, clients that are only receiving may hang: %v", err)
+		}
+		cancel()
+	}
 	time.Sleep(p.resetHold)
 }
 
@@ -560,8 +572,10 @@ type ingressProxyOpts struct {
 	// drainTimeout, resetHold and conntrackPath control what happens to the
 	// connections forwarded through this Pod at shutdown, see
 	// ingressProxy.drain and ingressProxy.resetForwardedConnections.
-	drainTimeout  time.Duration
-	resetHold     time.Duration
+	drainTimeout time.Duration
+	resetHold    time.Duration
+	// tcpResetMode turns on tailscaled's TCP reset mode for the reset step.
+	tcpResetMode  func(context.Context) error
 	conntrackPath string // defaults to /proc/net/nf_conntrack
 }
 
@@ -580,6 +594,7 @@ func (p *ingressProxy) configure(opts ingressProxyOpts) {
 	p.drainTimeout = opts.drainTimeout
 	p.drainPoll = time.Second
 	p.resetHold = opts.resetHold
+	p.tcpResetMode = opts.tcpResetMode
 	p.conntrackPath = cmp.Or(opts.conntrackPath, "/proc/net/nf_conntrack")
 	if d, err := time.ParseDuration(testSleepDuration); err == nil && d > 0 {
 		p.drainPoll = d

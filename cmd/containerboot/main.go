@@ -608,6 +608,7 @@ func run() error {
 			drainTimeout:      cfg.IngressDrainTimeout,
 			resetHold:         cfg.IngressResetHold,
 			conntrackPath:     filepath.Join(cfg.Root, "proc/net/nf_conntrack"),
+			tcpResetMode:      func(ctx context.Context) error { return setTCPResetMode(ctx, client) },
 		})
 		if err := ip.reconcileAdvertisement(bootCtx); err != nil {
 			return fmt.Errorf("ingress proxy: error withholding Tailscale Service advertisement: %w", err)
@@ -1398,6 +1399,27 @@ func serviceIPsFromNetMap(nm netmapState, fqdn dnsname.FQDN) []netip.Prefix {
 	}
 
 	return prefixes
+}
+
+// setTCPResetMode turns on tailscaled's TCP reset mode through the fork's
+// tcp-reset-mode LocalAPI endpoint (ipn/localapi/debug.go): every TCP segment
+// still forwarded through this Pod is replaced by a RST to its destination,
+// which reaches clients that only receive. An iptables REJECT answers only a
+// segment's sender, so on its own it never reaches them.
+func setTCPResetMode(ctx context.Context, lc *local.Client) error {
+	req, err := http.NewRequestWithContext(ctx, "POST", "http://"+apitype.LocalAPIHost+"/localapi/v0/tcp-reset-mode?enabled=true", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := lc.DoLocalRequest(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("tcp-reset-mode: %s", resp.Status)
+	}
+	return nil
 }
 
 // setVIPDraining marks this node as a draining Tailscale Service host through

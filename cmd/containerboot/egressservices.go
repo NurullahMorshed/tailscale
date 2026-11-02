@@ -681,6 +681,16 @@ func (ep *egressProxy) resetForwardedConnections() {
 		log.Printf("error adding TCP reset rule, connections still forwarded via this Pod will time out on the client side instead: %v", err)
 		return
 	}
+	// The rule answers a segment's sender, which never reaches a client that
+	// is only receiving (a stream from the tailnet target): reset mode turns
+	// the target's segments into RSTs to that client.
+	if ep.tsClient != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := setTCPResetMode(ctx, ep.tsClient); err != nil {
+			log.Printf("error turning on TCP reset mode, clients that are only receiving may hang: %v", err)
+		}
+		cancel()
+	}
 	time.Sleep(ep.resetHold)
 }
 

@@ -57,7 +57,7 @@ package ipnlocal
 
 import (
 	"cmp"
-	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"net/netip"
@@ -130,11 +130,11 @@ type vipFlowPin struct {
 }
 
 // noteAck records the ACK number of an outbound TCP packet of this flow.
-func (pin *vipFlowPin) noteAck(p *packet.Parsed, pkt []byte) {
+func (pin *vipFlowPin) noteAck(p *packet.Parsed) {
 	if p.TCPFlags&packet.TCPAck == 0 {
 		return
 	}
-	if ack, ok := tcpAckNumber(pkt); ok {
+	if _, ack, ok := p.TCPSeqAck(); ok {
 		pin.rstSeq.Store(1<<32 | uint64(ack))
 	}
 }
@@ -251,7 +251,7 @@ func (t *vipFlowTable) lookup(dst netip.Addr, pkt []byte) (key.NodePublic, bool)
 		}
 		if _, live := snap.peerVIPs[pin.peer]; live {
 			pin.lastSeen.Store(now.UnixNano())
-			pin.noteAck(&p, pkt)
+			pin.noteAck(&p)
 			if p.TCPFlags&packet.TCPFin != 0 {
 				pin.closing.Store(true)
 			}
@@ -273,7 +273,7 @@ func (t *vipFlowTable) lookup(dst netip.Addr, pkt []byte) (key.NodePublic, bool)
 	if t.nflows.Load() < vipFlowMaxEntries {
 		pin := &vipFlowPin{peer: peer}
 		pin.lastSeen.Store(now.UnixNano())
-		pin.noteAck(&p, pkt)
+		pin.noteAck(&p)
 		// A first-seen packet that already carries FIN (a flow that
 		// predates us, or one whose pin was just dropped) only needs
 		// the closing handshake to finish.
@@ -305,7 +305,9 @@ func (t *vipFlowTable) resetPinned(lost map[key.NodePublic]bool, names map[key.N
 		if t.inject == nil || seq == 0 {
 			return true
 		}
-		if pkt := tcpResetToClient(tuple, uint32(seq)); pkt != nil {
+		// From the VIP side back to the client, at the client's next expected byte.
+		rst := packet.GenerateTCP(netip.AddrPortFrom(tuple.DstAddr(), tuple.DstPort()), netip.AddrPortFrom(tuple.SrcAddr(), tuple.SrcPort()), uint32(seq), 0, packet.TCPRst)
+		if pkt := rst; pkt != nil {
 			if err := t.inject(pkt); err != nil {
 				t.logf("injecting a reset for %v: %v", tuple, err)
 			} else {
@@ -325,92 +327,6 @@ func (t *vipFlowTable) resetPinned(lost map[key.NodePublic]bool, names map[key.N
 	}
 	slices.Sort(who)
 	t.logf("replica(s) %v went away: dropped %d pinned flows, reset %d", who, dropped, reset)
-}
-
-// tcpAckNumber returns the acknowledgment number of an IPv4 or IPv6 TCP
-// packet without extension headers.
-func tcpAckNumber(pkt []byte) (uint32, bool) {
-	off, ok := tcpOffset(pkt)
-	if !ok || len(pkt) < off+20 {
-		return 0, false
-	}
-	return binary.BigEndian.Uint32(pkt[off+8 : off+12]), true
-}
-
-func tcpOffset(pkt []byte) (int, bool) {
-	if len(pkt) < 1 {
-		return 0, false
-	}
-	switch pkt[0] >> 4 {
-	case 4:
-		if len(pkt) < 20 || pkt[9] != 6 {
-			return 0, false
-		}
-		return int(pkt[0]&0x0f) * 4, true
-	case 6:
-		if len(pkt) < 40 || pkt[6] != 6 {
-			return 0, false
-		}
-		return 40, true
-	}
-	return 0, false
-}
-
-// tcpResetToClient builds a RST from the VIP side of an outbound flow back to
-// its client, with sequence number seq (the client's next expected byte).
-func tcpResetToClient(t flowtrack.Tuple, seq uint32) []byte {
-	src, dst := t.DstAddr(), t.SrcAddr() // from the VIP to the client
-	var pkt []byte
-	switch {
-	case src.Is4() && dst.Is4():
-		pkt = make([]byte, 40)
-		pkt[0] = 0x45
-		binary.BigEndian.PutUint16(pkt[2:], 40)
-		pkt[8] = 64
-		pkt[9] = 6
-		s, d := src.As4(), dst.As4()
-		copy(pkt[12:16], s[:])
-		copy(pkt[16:20], d[:])
-		binary.BigEndian.PutUint16(pkt[10:], ^fold16(sum16(0, pkt[:20])))
-	case src.Is6() && dst.Is6():
-		pkt = make([]byte, 60)
-		pkt[0] = 0x60
-		binary.BigEndian.PutUint16(pkt[4:], 20)
-		pkt[6] = 6
-		pkt[7] = 64
-		s, d := src.As16(), dst.As16()
-		copy(pkt[8:24], s[:])
-		copy(pkt[24:40], d[:])
-	default:
-		return nil
-	}
-	tcp := pkt[len(pkt)-20:]
-	binary.BigEndian.PutUint16(tcp[0:], t.DstPort())
-	binary.BigEndian.PutUint16(tcp[2:], t.SrcPort())
-	binary.BigEndian.PutUint32(tcp[4:], seq)
-	tcp[12] = 5 << 4
-	tcp[13] = byte(packet.TCPRst)
-	sum := sum16(sum16(0, src.AsSlice()), dst.AsSlice()) + 6 + uint32(len(tcp))
-	binary.BigEndian.PutUint16(tcp[16:], ^fold16(sum16(sum, tcp)))
-	return pkt
-}
-
-// sum16 adds b to a ones'-complement checksum accumulator.
-func sum16(s uint32, b []byte) uint32 {
-	for i := 0; i+1 < len(b); i += 2 {
-		s += uint32(b[i])<<8 | uint32(b[i+1])
-	}
-	if len(b)%2 == 1 {
-		s += uint32(b[len(b)-1]) << 8
-	}
-	return s
-}
-
-func fold16(s uint32) uint16 {
-	for s>>16 != 0 {
-		s = s&0xffff + s>>16
-	}
-	return uint16(s)
 }
 
 func (t *vipFlowTable) evict(tuple flowtrack.Tuple) {
@@ -898,4 +814,17 @@ func (b *LocalBackend) addStickyServiceIPsLocked(localNetsB *netipx.IPSetBuilder
 	for addr := range b.stickyServiceIPs {
 		localNetsB.Add(addr)
 	}
+}
+
+// SetTCPResetMode turns the tun device's TCP reset mode on or off
+// (tstun.Wrapper.SetTCPResetMode). A forwarding proxy turns it on as it shuts
+// down so that clients which only receive learn of it at once.
+func (b *LocalBackend) SetTCPResetMode(on bool) error {
+	tunWrap, ok := b.sys.Tun.GetOK()
+	if !ok {
+		return errors.New("no tun device")
+	}
+	b.logf("TCP reset mode: %v", on)
+	tunWrap.SetTCPResetMode(on)
+	return nil
 }
