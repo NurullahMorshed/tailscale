@@ -913,6 +913,7 @@ func TestProxyGroup(t *testing.T) {
 			Type: tsapi.ProxyGroupTypeEgress,
 		},
 	}
+	pg.Status.Selector = pgPodSelector(pg.Name)
 
 	fc := fake.NewClientBuilder().
 		WithScheme(tsapi.GlobalScheme).
@@ -1607,6 +1608,7 @@ func TestKubeAPIServerStatusConditionFlow(t *testing.T) {
 			},
 		},
 	}
+	pg.Status.Selector = pgPodSelector(pg.Name)
 	stateSecret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      pgStateSecretName(pg.Name, 0),
