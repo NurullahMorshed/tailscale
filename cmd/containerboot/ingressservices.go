@@ -11,7 +11,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -26,8 +28,10 @@ import (
 	"tailscale.com/client/local"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/conffile"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/kube/ingressservices"
 	"tailscale.com/kube/kubeclient"
+	"tailscale.com/tailcfg"
 	"tailscale.com/util/linuxfw"
 	"tailscale.com/util/mak"
 )
@@ -75,6 +79,9 @@ type ingressProxy struct {
 	// configured is the ingress config that the last successful sync
 	// installed rules for, or nil if nothing is configured.
 	configured atomic.Pointer[ingressservices.Configs]
+	// statusFn reads tailscaled's status without peers, for readiness
+	// (LocalClient.StatusWithoutPeers); nil reports the proxy not ready.
+	statusFn func(context.Context) (*ipnstate.Status, error)
 	// shuttingDown is set when the Pod starts to terminate, after which the
 	// advertisement is never touched again (the shutdown path unadvertises).
 	shuttingDown atomic.Bool
@@ -577,6 +584,8 @@ type ingressProxyOpts struct {
 	// tcpResetMode turns on tailscaled's TCP reset mode for the reset step.
 	tcpResetMode  func(context.Context) error
 	conntrackPath string // defaults to /proc/net/nf_conntrack
+	// statusFn reads tailscaled's status for the readiness endpoint.
+	statusFn func(context.Context) (*ipnstate.Status, error)
 }
 
 // configure sets the ingress proxy's configuration. It is called once on start
@@ -595,6 +604,7 @@ func (p *ingressProxy) configure(opts ingressProxyOpts) {
 	p.drainPoll = time.Second
 	p.resetHold = opts.resetHold
 	p.tcpResetMode = opts.tcpResetMode
+	p.statusFn = opts.statusFn
 	p.conntrackPath = cmp.Or(opts.conntrackPath, "/proc/net/nf_conntrack")
 	if d, err := time.ParseDuration(testSleepDuration); err == nil && d > 0 {
 		p.drainPoll = d
@@ -612,4 +622,64 @@ func ingressServicesStatusIsEqual(st, st1 *ingressservices.Configs) bool {
 		return false
 	}
 	return reflect.DeepEqual(*st, *st1)
+}
+
+// serveReadyz is the Pod's readiness endpoint (Inworld fork): 200 once the
+// proxy serves every Service it is configured for, 503 with the reason
+// otherwise. The operator points the ingress ProxyGroup readiness probe at
+// it, so a Ready Pod is one tailnet clients can be sent to: a rollout
+// (our rollout script, a StatefulSet) moves on only once the replacement serves.
+// Whether a given client can already reach it is the client's to find out
+// (tailscaled's VIP flow pinning pings a replica before spreading to it).
+func (p *ingressProxy) serveReadyz(w http.ResponseWriter, r *http.Request) {
+	if ok, why := p.ready(r.Context()); !ok {
+		http.Error(w, why, http.StatusServiceUnavailable)
+		return
+	}
+	io.WriteString(w, "ok")
+}
+
+// ready reports whether the proxy serves its Services: it is not shutting
+// down, the DNAT rules for its configuration are installed, tailscaled is
+// running, and control has made this node a host of every configured
+// Service (the ServiceHost capability, which is also what lets the packet
+// filter accept their traffic). With nothing configured it is ready once
+// tailscaled runs.
+func (p *ingressProxy) ready(ctx context.Context) (bool, string) {
+	if p.shuttingDown.Load() {
+		return false, "shutting down"
+	}
+	if !p.rulesReady.Load() {
+		return false, "forwarding rules not installed yet"
+	}
+	if p.statusFn == nil {
+		return false, "no tailscaled status"
+	}
+	st, err := p.statusFn(ctx)
+	if err != nil {
+		return false, fmt.Sprintf("reading tailscaled status: %v", err)
+	}
+	if st.BackendState != ipn.Running.String() {
+		return false, "tailscaled is " + st.BackendState
+	}
+	cfgs := p.configured.Load()
+	if cfgs == nil || len(*cfgs) == 0 {
+		return true, ""
+	}
+	hosted := map[tailcfg.ServiceName]bool{}
+	if st.Self != nil {
+		if sms, err := tailcfg.UnmarshalNodeCapJSON[tailcfg.ServiceIPMappings](st.Self.CapMap, tailcfg.NodeAttrServiceHost); err == nil {
+			for _, sm := range sms {
+				for name := range sm {
+					hosted[name] = true
+				}
+			}
+		}
+	}
+	for name := range *cfgs {
+		if !hosted[tailcfg.ServiceName(name)] {
+			return false, fmt.Sprintf("control has not made this node a host of %s yet", name)
+		}
+	}
+	return true, ""
 }

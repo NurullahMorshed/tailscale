@@ -609,6 +609,7 @@ func run() error {
 			resetHold:         cfg.IngressResetHold,
 			conntrackPath:     filepath.Join(cfg.Root, "proc/net/nf_conntrack"),
 			tcpResetMode:      func(ctx context.Context) error { return setTCPResetMode(ctx, client) },
+			statusFn:          client.StatusWithoutPeers,
 		})
 		if err := ip.reconcileAdvertisement(bootCtx); err != nil {
 			return fmt.Errorf("ingress proxy: error withholding Tailscale Service advertisement: %w", err)
@@ -632,8 +633,13 @@ func run() error {
 		defer close()
 	}
 
-	if cfg.localMetricsEnabled() || cfg.localHealthEnabled() || cfg.egressSvcsTerminateEPEnabled() {
+	if cfg.localMetricsEnabled() || cfg.localHealthEnabled() || cfg.egressSvcsTerminateEPEnabled() || cfg.ingressReadinessEnabled() {
 		mux := http.NewServeMux()
+
+		if cfg.ingressReadinessEnabled() {
+			log.Printf("Running ingress readiness endpoint at %s/readyz", cfg.LocalAddrPort)
+			mux.HandleFunc("GET /readyz", ip.serveReadyz)
+		}
 
 		if cfg.localMetricsEnabled() {
 			log.Printf("Running metrics endpoint at %s/metrics", cfg.LocalAddrPort)

@@ -9,7 +9,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -20,10 +22,12 @@ import (
 	"time"
 
 	"tailscale.com/ipn"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/kube/ingressservices"
 	"tailscale.com/kube/kubeapi"
 	"tailscale.com/kube/kubeclient"
 	klc "tailscale.com/kube/localclient"
+	"tailscale.com/tailcfg"
 	"tailscale.com/util/linuxfw"
 )
 
@@ -703,4 +707,54 @@ func TestResetForwardedConnections_Ingress(t *testing.T) {
 			t.Errorf("AddInboundTCPResetRule called with %v, want no calls", got)
 		}
 	})
+}
+
+func TestIngressReady(t *testing.T) {
+	hostOf := func(services ...string) *ipnstate.PeerStatus {
+		m := tailcfg.ServiceIPMappings{}
+		for _, s := range services {
+			m[tailcfg.ServiceName(s)] = []netip.Addr{netip.MustParseAddr("100.100.0.1")}
+		}
+		j, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &ipnstate.PeerStatus{CapMap: tailcfg.NodeCapMap{tailcfg.NodeAttrServiceHost: []tailcfg.RawMessage{tailcfg.RawMessage(j)}}}
+	}
+	configured := &ingressservices.Configs{"svc:a": {}, "svc:b": {}}
+	for _, tc := range []struct {
+		name         string
+		rulesReady   bool
+		shuttingDown bool
+		cfgs         *ingressservices.Configs
+		status       *ipnstate.Status
+		statusErr    error
+		want         bool
+		why          string
+	}{
+		{name: "rules not installed", cfgs: configured, status: &ipnstate.Status{BackendState: "Running", Self: hostOf("svc:a", "svc:b")}, why: "forwarding rules"},
+		{name: "not running", rulesReady: true, cfgs: configured, status: &ipnstate.Status{BackendState: "Starting"}, why: "Starting"},
+		{name: "status error", rulesReady: true, cfgs: configured, statusErr: errors.New("boom"), why: "boom"},
+		{name: "not yet a host of every Service", rulesReady: true, cfgs: configured, status: &ipnstate.Status{BackendState: "Running", Self: hostOf("svc:a")}, why: "svc:b"},
+		{name: "serving", rulesReady: true, cfgs: configured, status: &ipnstate.Status{BackendState: "Running", Self: hostOf("svc:a", "svc:b")}, want: true},
+		{name: "nothing configured", rulesReady: true, status: &ipnstate.Status{BackendState: "Running"}, want: true},
+		{name: "shutting down", rulesReady: true, shuttingDown: true, cfgs: configured, status: &ipnstate.Status{BackendState: "Running", Self: hostOf("svc:a", "svc:b")}, why: "shutting down"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &ingressProxy{statusFn: func(context.Context) (*ipnstate.Status, error) { return tc.status, tc.statusErr }}
+			p.rulesReady.Store(tc.rulesReady)
+			p.shuttingDown.Store(tc.shuttingDown)
+			p.configured.Store(tc.cfgs)
+			got, why := p.ready(t.Context())
+			if got != tc.want || !strings.Contains(why, tc.why) {
+				t.Errorf("ready() = %v, %q; want %v and a reason containing %q", got, why, tc.want, tc.why)
+			}
+
+			rec := httptest.NewRecorder()
+			p.serveReadyz(rec, httptest.NewRequest("GET", "/readyz", nil))
+			if wantCode := map[bool]int{true: 200, false: 503}[tc.want]; rec.Code != wantCode {
+				t.Errorf("/readyz status %d, want %d", rec.Code, wantCode)
+			}
+		})
+	}
 }

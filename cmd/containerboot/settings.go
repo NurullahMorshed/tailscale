@@ -487,6 +487,12 @@ func (cfg *settings) localMetricsEnabled() bool {
 	return cfg.LocalAddrPort != "" && cfg.MetricsEnabled
 }
 
+// ingressReadinessEnabled reports whether an ingress proxy serves its
+// readiness endpoint (/readyz, Inworld fork) on LocalAddrPort.
+func (cfg *settings) ingressReadinessEnabled() bool {
+	return cfg.LocalAddrPort != "" && cfg.IngressProxiesCfgPath != ""
+}
+
 func (cfg *settings) localHealthEnabled() bool {
 	return cfg.LocalAddrPort != "" && cfg.HealthCheckEnabled
 }
