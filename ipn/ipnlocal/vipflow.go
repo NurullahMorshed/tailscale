@@ -43,11 +43,21 @@ package ipnlocal
 // drain. The Hostinfo.App of peers is the one replica-level signal control
 // passes to clients: it strips the Service advertisement of non-primary peers.
 //
+// When a replica that flows are pinned to goes offline or restarts (its disco
+// key changes), those flows are dead: the new process has no state for them,
+// and the server keeps sending to the old one. A client that only receives
+// sends nothing that could draw a reset, so it would hang until its own
+// timeout. The table remembers each pinned flow's latest outbound ACK number
+// and injects a TCP RST towards the local client for every flow pinned to a
+// lost replica, so applications fail fast and retry.
+//
 // On the replica itself, TS_SERVICE_IP_STICKY keeps every Service IP this
 // process has hosted in the packet filter's local set, so traffic pinned to it
 // is still accepted after it stops advertising (see addStickyServiceIPsLocked).
 
 import (
+	"cmp"
+	"encoding/binary"
 	"fmt"
 	"hash/fnv"
 	"net/netip"
@@ -105,6 +115,7 @@ var (
 	metricVIPFlowEvictedRST  = clientmetric.NewCounter("localbackend_vipflow_evicted_rst")
 	metricVIPFlowEvictedDead = clientmetric.NewCounter("localbackend_vipflow_evicted_peer_gone")
 	metricVIPFlowEvictedIdle = clientmetric.NewCounter("localbackend_vipflow_evicted_idle")
+	metricVIPFlowResetLost   = clientmetric.NewCounter("localbackend_vipflow_reset_replica_lost")
 )
 
 // vipFlowPin is one pinned flow.
@@ -112,6 +123,20 @@ type vipFlowPin struct {
 	peer     key.NodePublic
 	lastSeen atomic.Int64 // unix nanoseconds of the last outbound packet
 	closing  atomic.Bool  // a FIN was seen; the pin expires on vipFlowClosingTTL
+	// rstSeq is 1<<32 | the ACK number of the client's latest outbound ACK,
+	// the sequence number a RST must carry for the client to accept it;
+	// 0 until an ACK was seen.
+	rstSeq atomic.Uint64
+}
+
+// noteAck records the ACK number of an outbound TCP packet of this flow.
+func (pin *vipFlowPin) noteAck(p *packet.Parsed, pkt []byte) {
+	if p.TCPFlags&packet.TCPAck == 0 {
+		return
+	}
+	if ack, ok := tcpAckNumber(pkt); ok {
+		pin.rstSeq.Store(1<<32 | uint64(ack))
+	}
 }
 
 // vipCandidates is the set of peers that may receive a new flow for one VIP.
@@ -142,8 +167,9 @@ func (c *vipCandidates) pick(t flowtrack.Tuple) key.NodePublic {
 // vipSnapshot is the immutable per-netmap view the packet path reads.
 type vipSnapshot struct {
 	byVIP    map[netip.Addr]*vipCandidates
-	peerVIPs map[key.NodePublic][]netip.Prefix // VIP prefixes each candidate must be allowed to source
-	names    map[key.NodePublic]string         // hostnames, for logs and debugging
+	peerVIPs map[key.NodePublic][]netip.Prefix  // VIP prefixes each candidate must be allowed to source
+	names    map[key.NodePublic]string          // hostnames, for logs and debugging
+	disco    map[key.NodePublic]key.DiscoPublic // online candidates' disco keys; a change means a new process
 }
 
 // vipFlowTable holds the pins and the current snapshot.
@@ -158,6 +184,10 @@ type vipFlowTable struct {
 	mu         sync.Mutex
 	seenOwners map[netip.Addr]map[key.NodePublic]bool
 	static     map[string][]string // TS_VIP_PEERS: VIP address or name -> hostnames
+
+	// inject delivers a packet to the local network stack as if it came from
+	// the tailnet (tstun.Wrapper.InjectInboundCopy); nil disables resets.
+	inject func([]byte) error
 }
 
 func newVIPFlowTable(logf logger.Logf, now func() time.Time) *vipFlowTable {
@@ -221,6 +251,7 @@ func (t *vipFlowTable) lookup(dst netip.Addr, pkt []byte) (key.NodePublic, bool)
 		}
 		if _, live := snap.peerVIPs[pin.peer]; live {
 			pin.lastSeen.Store(now.UnixNano())
+			pin.noteAck(&p, pkt)
 			if p.TCPFlags&packet.TCPFin != 0 {
 				pin.closing.Store(true)
 			}
@@ -242,6 +273,7 @@ func (t *vipFlowTable) lookup(dst netip.Addr, pkt []byte) (key.NodePublic, bool)
 	if t.nflows.Load() < vipFlowMaxEntries {
 		pin := &vipFlowPin{peer: peer}
 		pin.lastSeen.Store(now.UnixNano())
+		pin.noteAck(&p, pkt)
 		// A first-seen packet that already carries FIN (a flow that
 		// predates us, or one whose pin was just dropped) only needs
 		// the closing handshake to finish.
@@ -252,6 +284,133 @@ func (t *vipFlowTable) lookup(dst netip.Addr, pkt []byte) (key.NodePublic, bool)
 		}
 	}
 	return peer, true
+}
+
+// resetPinned evicts every pin to a lost replica and, where the flow's
+// latest ACK number is known, injects a TCP RST towards the local client.
+func (t *vipFlowTable) resetPinned(lost map[key.NodePublic]bool, names map[key.NodePublic]string) {
+	if len(lost) == 0 {
+		return
+	}
+	reset, dropped := 0, 0
+	t.flows.Range(func(k, v any) bool {
+		pin := v.(*vipFlowPin)
+		if !lost[pin.peer] {
+			return true
+		}
+		tuple := k.(flowtrack.Tuple)
+		t.evict(tuple)
+		dropped++
+		seq := pin.rstSeq.Load()
+		if t.inject == nil || seq == 0 {
+			return true
+		}
+		if pkt := tcpResetToClient(tuple, uint32(seq)); pkt != nil {
+			if err := t.inject(pkt); err != nil {
+				t.logf("injecting a reset for %v: %v", tuple, err)
+			} else {
+				reset++
+			}
+		}
+		return true
+	})
+	if dropped == 0 {
+		return
+	}
+	metricVIPFlowEvictedDead.Add(int64(dropped))
+	metricVIPFlowResetLost.Add(int64(reset))
+	var who []string
+	for k := range lost {
+		who = append(who, cmp.Or(names[k], k.ShortString()))
+	}
+	slices.Sort(who)
+	t.logf("replica(s) %v went away: dropped %d pinned flows, reset %d", who, dropped, reset)
+}
+
+// tcpAckNumber returns the acknowledgment number of an IPv4 or IPv6 TCP
+// packet without extension headers.
+func tcpAckNumber(pkt []byte) (uint32, bool) {
+	off, ok := tcpOffset(pkt)
+	if !ok || len(pkt) < off+20 {
+		return 0, false
+	}
+	return binary.BigEndian.Uint32(pkt[off+8 : off+12]), true
+}
+
+func tcpOffset(pkt []byte) (int, bool) {
+	if len(pkt) < 1 {
+		return 0, false
+	}
+	switch pkt[0] >> 4 {
+	case 4:
+		if len(pkt) < 20 || pkt[9] != 6 {
+			return 0, false
+		}
+		return int(pkt[0]&0x0f) * 4, true
+	case 6:
+		if len(pkt) < 40 || pkt[6] != 6 {
+			return 0, false
+		}
+		return 40, true
+	}
+	return 0, false
+}
+
+// tcpResetToClient builds a RST from the VIP side of an outbound flow back to
+// its client, with sequence number seq (the client's next expected byte).
+func tcpResetToClient(t flowtrack.Tuple, seq uint32) []byte {
+	src, dst := t.DstAddr(), t.SrcAddr() // from the VIP to the client
+	var pkt []byte
+	switch {
+	case src.Is4() && dst.Is4():
+		pkt = make([]byte, 40)
+		pkt[0] = 0x45
+		binary.BigEndian.PutUint16(pkt[2:], 40)
+		pkt[8] = 64
+		pkt[9] = 6
+		s, d := src.As4(), dst.As4()
+		copy(pkt[12:16], s[:])
+		copy(pkt[16:20], d[:])
+		binary.BigEndian.PutUint16(pkt[10:], ^fold16(sum16(0, pkt[:20])))
+	case src.Is6() && dst.Is6():
+		pkt = make([]byte, 60)
+		pkt[0] = 0x60
+		binary.BigEndian.PutUint16(pkt[4:], 20)
+		pkt[6] = 6
+		pkt[7] = 64
+		s, d := src.As16(), dst.As16()
+		copy(pkt[8:24], s[:])
+		copy(pkt[24:40], d[:])
+	default:
+		return nil
+	}
+	tcp := pkt[len(pkt)-20:]
+	binary.BigEndian.PutUint16(tcp[0:], t.DstPort())
+	binary.BigEndian.PutUint16(tcp[2:], t.SrcPort())
+	binary.BigEndian.PutUint32(tcp[4:], seq)
+	tcp[12] = 5 << 4
+	tcp[13] = byte(packet.TCPRst)
+	sum := sum16(sum16(0, src.AsSlice()), dst.AsSlice()) + 6 + uint32(len(tcp))
+	binary.BigEndian.PutUint16(tcp[16:], ^fold16(sum16(sum, tcp)))
+	return pkt
+}
+
+// sum16 adds b to a ones'-complement checksum accumulator.
+func sum16(s uint32, b []byte) uint32 {
+	for i := 0; i+1 < len(b); i += 2 {
+		s += uint32(b[i])<<8 | uint32(b[i+1])
+	}
+	if len(b)%2 == 1 {
+		s += uint32(b[len(b)-1]) << 8
+	}
+	return s
+}
+
+func fold16(s uint32) uint16 {
+	for s>>16 != 0 {
+		s = s&0xffff + s>>16
+	}
+	return uint16(s)
 }
 
 func (t *vipFlowTable) evict(tuple flowtrack.Tuple) {
@@ -373,6 +532,7 @@ func (t *vipFlowTable) rebuild(src vipPeerSource) (changed []key.NodePublic) {
 		byVIP:    make(map[netip.Addr]*vipCandidates, len(owners)),
 		peerVIPs: map[key.NodePublic][]netip.Prefix{},
 		names:    map[key.NodePublic]string{},
+		disco:    map[key.NodePublic]key.DiscoPublic{},
 	}
 	for vip, owner := range owners {
 		cands := map[key.NodePublic]tailcfg.NodeView{owner.Key(): owner}
@@ -419,6 +579,12 @@ func (t *vipFlowTable) rebuild(src vipPeerSource) (changed []key.NodePublic) {
 			// that announce serving the same Services as the owner.
 			snap.peerVIPs[k] = append(snap.peerVIPs[k], pfx)
 			snap.names[k] = p.Hostinfo().Hostname()
+			if online(p) {
+				// Only an online replica can still hold the flows pinned
+				// to it; one that drops out of here, even as the owner
+				// control has not moved the VIP away from yet, is lost.
+				snap.disco[k] = p.DiscoKey()
+			}
 			_, set, draining := vipAppMarkers(p.Hostinfo().App())
 			if draining {
 				continue
@@ -438,6 +604,16 @@ func (t *vipFlowTable) rebuild(src vipPeerSource) (changed []key.NodePublic) {
 	var oldPeerVIPs map[key.NodePublic][]netip.Prefix
 	if old != nil {
 		oldPeerVIPs = old.peerVIPs
+		// A replica that left the candidates (offline, removed) or came
+		// back as a new process (new disco key) holds none of the flows
+		// pinned to it any more.
+		lost := map[key.NodePublic]bool{}
+		for k, d := range old.disco {
+			if nd, ok := snap.disco[k]; !ok || nd != d {
+				lost[k] = true
+			}
+		}
+		t.resetPinned(lost, old.names)
 	}
 	for k, pfxs := range snap.peerVIPs {
 		if !slices.Equal(oldPeerVIPs[k], pfxs) {

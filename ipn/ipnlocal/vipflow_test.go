@@ -16,8 +16,10 @@ import (
 	"time"
 
 	"tailscale.com/ipn"
+	"tailscale.com/net/flowtrack"
 	"tailscale.com/net/packet"
 	"tailscale.com/tailcfg"
+	"tailscale.com/types/ipproto"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
 )
@@ -91,6 +93,7 @@ type vipTestNode struct {
 	addr     netip.Addr
 	vips     []netip.Addr // control-mapped VIPs (in AllowedIPs)
 	offline  bool
+	disco    key.DiscoPublic
 }
 
 func (n vipTestNode) view() tailcfg.NodeView {
@@ -103,6 +106,7 @@ func (n vipTestNode) view() tailcfg.NodeView {
 		Tags:      n.tags,
 		Addresses: []netip.Prefix{netip.PrefixFrom(n.addr, 32)},
 		Online:    &online,
+		DiscoKey:  n.disco,
 	}
 	node.AllowedIPs = append(node.AllowedIPs, netip.PrefixFrom(n.addr, 32))
 	for _, v := range n.vips {
@@ -611,5 +615,117 @@ func TestVIPMarkersRestartMapPoll(t *testing.T) {
 	}
 	if _, _, draining := vipAppMarkers(cc.hi.App); !draining {
 		t.Errorf("Hostinfo sent while draining has App %q, want the draining marker", cc.hi.App)
+	}
+}
+
+// tcp4Ack is tcp4 with an acknowledgment number.
+func tcp4Ack(src, dst netip.Addr, sport, dport uint16, flags packet.TCPFlag, ack uint32) []byte {
+	b := tcp4(src, dst, sport, dport, flags)
+	binary.BigEndian.PutUint32(b[28:], ack)
+	return b
+}
+
+func TestTCPResetToClient(t *testing.T) {
+	client, vip := netip.MustParseAddr("100.64.0.9"), netip.MustParseAddr("100.100.0.1")
+	var p packet.Parsed
+	p.Decode(tcp4(client, vip, 40000, 80, packet.TCPAck))
+	rst := tcpResetToClient(tupleOf(p), 0xdeadbeef)
+	var r packet.Parsed
+	r.Decode(rst)
+	if r.Src != netip.AddrPortFrom(vip, 80) || r.Dst != netip.AddrPortFrom(client, 40000) {
+		t.Fatalf("reset goes %v -> %v, want the VIP back to the client", r.Src, r.Dst)
+	}
+	if r.TCPFlags != packet.TCPRst {
+		t.Errorf("flags = %v, want RST only", r.TCPFlags)
+	}
+	if got := binary.BigEndian.Uint32(rst[24:28]); got != 0xdeadbeef {
+		t.Errorf("seq = %#x, want the client's ACK number", got)
+	}
+	if fold16(sum16(0, rst[:20])) != 0xffff {
+		t.Error("bad IPv4 header checksum")
+	}
+	pseudo := sum16(sum16(0, vip.AsSlice()), client.AsSlice()) + 6 + 20
+	if fold16(sum16(pseudo, rst[20:])) != 0xffff {
+		t.Error("bad TCP checksum")
+	}
+
+	c6, v6 := netip.MustParseAddr("fd7a:115c:a1e0::9"), netip.MustParseAddr("fd7a:115c:a1e0::3c2b:c47e")
+	t6 := flowtrack.MakeTuple(ipproto.TCP, netip.AddrPortFrom(c6, 40001), netip.AddrPortFrom(v6, 80))
+	rst6 := tcpResetToClient(t6, 7)
+	r.Decode(rst6)
+	if r.Src != netip.AddrPortFrom(v6, 80) || r.Dst != netip.AddrPortFrom(c6, 40001) || r.TCPFlags != packet.TCPRst {
+		t.Fatalf("IPv6 reset: %v -> %v flags %v", r.Src, r.Dst, r.TCPFlags)
+	}
+	pseudo6 := sum16(sum16(0, v6.AsSlice()), c6.AsSlice()) + 6 + 20
+	if fold16(sum16(pseudo6, rst6[40:])) != 0xffff {
+		t.Error("bad IPv6 TCP checksum")
+	}
+}
+
+func TestVIPFlowResetsFlowsOfLostReplica(t *testing.T) {
+	r0, r1, _, _, client := newVIPTestNodes()
+	r0.vips = []netip.Addr{vipTestVIP}
+	r0.disco, r1.disco = key.NewDisco().Public(), key.NewDisco().Public()
+	src := &vipTestSource{peers: []tailcfg.NodeView{r0.view(), r1.view(), client.view()}}
+	tbl := newVIPFlowTable(logger.Discard, time.Now)
+	var injected [][]byte
+	tbl.inject = func(b []byte) error { injected = append(injected, b); return nil }
+	tbl.rebuild(src)
+
+	// Open flows and let the client acknowledge some data on each.
+	on := map[key.NodePublic][]uint16{}
+	for port := uint16(40000); port < 40032; port++ {
+		k, _ := tbl.lookup(vipTestVIP, tcp4(client.addr, vipTestVIP, port, 80, packet.TCPSyn))
+		tbl.lookup(vipTestVIP, tcp4Ack(client.addr, vipTestVIP, port, 80, packet.TCPAck, uint32(port)*1000))
+		on[k] = append(on[k], port)
+	}
+	if len(on[r0.key]) == 0 || len(on[r1.key]) == 0 {
+		t.Fatalf("flows not spread: %v", on)
+	}
+
+	// Nothing changed: no resets.
+	tbl.rebuild(src)
+	if len(injected) != 0 {
+		t.Fatalf("an unchanged netmap injected %d resets", len(injected))
+	}
+
+	// replica1 restarts: same node key, new disco key.
+	r1.disco = key.NewDisco().Public()
+	src.peers = []tailcfg.NodeView{r0.view(), r1.view(), client.view()}
+	tbl.rebuild(src)
+	if len(injected) != len(on[r1.key]) {
+		t.Fatalf("injected %d resets, want one per flow on the restarted replica (%d)", len(injected), len(on[r1.key]))
+	}
+	seen := map[uint16]bool{}
+	for _, b := range injected {
+		var r packet.Parsed
+		r.Decode(b)
+		port := r.Dst.Port()
+		seen[port] = true
+		if got := binary.BigEndian.Uint32(b[24:28]); got != uint32(port)*1000 {
+			t.Errorf("port %d: reset seq %d, want the flow's last ACK %d", port, got, uint32(port)*1000)
+		}
+	}
+	for _, port := range on[r1.key] {
+		if !seen[port] {
+			t.Errorf("flow on port %d (restarted replica) not reset", port)
+		}
+		if _, ok := tbl.flows.Load(flowTupleFor(client.addr, port)); ok {
+			t.Errorf("flow on port %d still pinned to the restarted replica", port)
+		}
+	}
+	for _, port := range on[r0.key] {
+		if seen[port] {
+			t.Errorf("flow on port %d (healthy replica) was reset", port)
+		}
+	}
+
+	// replica0 goes offline: its flows are reset too.
+	injected = nil
+	r0.offline = true
+	src.peers = []tailcfg.NodeView{r0.view(), r1.view(), client.view()}
+	tbl.rebuild(src)
+	if len(injected) != len(on[r0.key]) {
+		t.Errorf("offline replica: injected %d resets, want %d", len(injected), len(on[r0.key]))
 	}
 }
