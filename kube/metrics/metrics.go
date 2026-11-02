@@ -21,20 +21,23 @@ import (
 type metrics struct {
 	debugEndpoint string
 	lc            *local.Client
+	extra         []func(io.Writer) // append Prometheus text after tailscaled's metrics
 }
 
-func proxy(w http.ResponseWriter, r *http.Request, url string, do func(*http.Request) (*http.Response, error)) {
+// proxy forwards r to url and copies the response back. It reports whether
+// the upstream answered 200 and its body was copied.
+func proxy(w http.ResponseWriter, r *http.Request, url string, do func(*http.Request) (*http.Response, error)) bool {
 	req, err := http.NewRequestWithContext(r.Context(), r.Method, url, r.Body)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("failed to construct request: %s", err), http.StatusInternalServerError)
-		return
+		return false
 	}
 	req.Header = r.Header.Clone()
 
 	resp, err := do(req)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("failed to proxy request: %s", err), http.StatusInternalServerError)
-		return
+		return false
 	}
 	defer resp.Body.Close()
 
@@ -46,12 +49,19 @@ func proxy(w http.ResponseWriter, r *http.Request, url string, do func(*http.Req
 	w.WriteHeader(resp.StatusCode)
 	if _, err := io.Copy(w, resp.Body); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return false
 	}
+	return resp.StatusCode == http.StatusOK
 }
 
 func (m *metrics) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	localAPIURL := "http://" + apitype.LocalAPIHost + "/localapi/v0/usermetrics"
-	proxy(w, r, localAPIURL, m.lc.DoLocalRequest)
+	if !proxy(w, r, localAPIURL, m.lc.DoLocalRequest) {
+		return
+	}
+	for _, write := range m.extra {
+		write(w)
+	}
 }
 
 func (m *metrics) handleDebug(w http.ResponseWriter, r *http.Request) {
@@ -70,10 +80,13 @@ func (m *metrics) handleDebug(w http.ResponseWriter, r *http.Request) {
 // In 1.78.x and 1.80.x, it also proxies debug paths to tailscaled's debug
 // endpoint if configured to ease migration for a breaking change serving user
 // metrics instead of debug metrics on the "metrics" port.
-func RegisterMetricsHandlers(mux *http.ServeMux, lc *local.Client, debugAddrPort string) {
+// RegisterMetricsHandlers serves tailscaled's user metrics at /metrics. Each
+// extra func appends its own Prometheus text-format metrics after them.
+func RegisterMetricsHandlers(mux *http.ServeMux, lc *local.Client, debugAddrPort string, extra ...func(io.Writer)) {
 	m := &metrics{
 		lc:            lc,
 		debugEndpoint: debugAddrPort,
+		extra:         extra,
 	}
 
 	mux.HandleFunc("GET /metrics", m.handleMetrics)

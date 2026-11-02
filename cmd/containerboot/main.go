@@ -142,6 +142,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"iter"
 	"log"
@@ -635,7 +636,11 @@ func run() error {
 
 		if cfg.localMetricsEnabled() {
 			log.Printf("Running metrics endpoint at %s/metrics", cfg.LocalAddrPort)
-			metrics.RegisterMetricsHandlers(mux, client, cfg.DebugAddrPort)
+			var extra []func(io.Writer)
+			if cfg.IngressProxiesCfgPath != "" || cfg.EgressProxiesCfgPath != "" {
+				extra = append(extra, forwardedConnectionsMetricWriter(filepath.Join(cfg.Root, "proc/net/nf_conntrack")))
+			}
+			metrics.RegisterMetricsHandlers(mux, client, cfg.DebugAddrPort, extra...)
 		}
 
 		if cfg.localHealthEnabled() {
