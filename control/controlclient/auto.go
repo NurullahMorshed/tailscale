@@ -691,6 +691,16 @@ func (c *Auto) SetHostinfo(hi *tailcfg.Hostinfo) {
 	c.updateControl()
 }
 
+// RestartMapPoll (Inworld fork) restarts the map long-poll, so that the next
+// streaming MapRequest carries the current Hostinfo in full. Control stores a
+// Hostinfo sent as a lite update (SetHostinfo) but does not pass the change on
+// to peers until this node's map stream restarts or something it does
+// propagate (NetInfo, endpoints) changes too; a node that needs peers to see a
+// Hostinfo change promptly calls this right after SetHostinfo.
+func (c *Auto) RestartMapPoll() {
+	c.restartMap()
+}
+
 func (c *Auto) SetNetInfo(ni *tailcfg.NetInfo) {
 	if ni == nil {
 		panic("nil NetInfo")

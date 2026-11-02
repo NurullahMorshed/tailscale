@@ -9,6 +9,7 @@ import (
 	"go4.org/netipx"
 	"net/netip"
 	"slices"
+	"tailscale.com/control/controlclient"
 	"tailscale.com/envknob"
 	"tailscale.com/tailcfg/nodecap"
 	"testing"
@@ -563,5 +564,52 @@ func TestUpdateVIPServiceSetKeptWhileDraining(t *testing.T) {
 	b.updateVIPServiceSetLocked(unadvertised, self)
 	if b.vipServiceSet != "" {
 		t.Errorf("unadvertised replica that is not draining kept its set %q", b.vipServiceSet)
+	}
+}
+
+// restartingControl records RestartMapPoll calls on top of the mock client.
+type restartingControl struct {
+	*mockControl
+	restarts int
+}
+
+func (c *restartingControl) RestartMapPoll() { c.restarts++ }
+
+func TestVIPMarkersRestartMapPoll(t *testing.T) {
+	m := tailcfg.ServiceIPMappings{"svc:a": {netip.MustParseAddr("100.100.0.1")}}
+	j, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	self := (&tailcfg.Node{CapMap: tailcfg.NodeCapMap{nodecap.ServiceHost: []tailcfg.RawMessage{tailcfg.RawMessage(j)}}}).View()
+	advertising := (&ipn.Prefs{AdvertiseServices: []string{"svc:a"}}).View()
+
+	cc := &restartingControl{mockControl: newClient(t, controlclient.Options{Logf: t.Logf})}
+	b := &LocalBackend{logf: t.Logf, cc: cc, hostinfo: &tailcfg.Hostinfo{App: "k8s-operator-proxygroup-ingress"}}
+
+	b.mu.Lock()
+	b.updateVIPServiceSetLocked(advertising, self)
+	b.mu.Unlock()
+	if cc.restarts != 1 {
+		t.Fatalf("a new service set restarted the map poll %d times, want 1", cc.restarts)
+	}
+	if _, set, _ := vipAppMarkers(cc.hi.App); set == "" || set != b.vipServiceSet {
+		t.Errorf("Hostinfo sent with App %q, want the service set %q", cc.hi.App, b.vipServiceSet)
+	}
+
+	// Same set again: nothing sent, no restart.
+	b.mu.Lock()
+	b.updateVIPServiceSetLocked(advertising, self)
+	b.mu.Unlock()
+	if cc.restarts != 1 {
+		t.Errorf("an unchanged service set restarted the map poll (%d)", cc.restarts)
+	}
+
+	b.SetVIPDraining(true)
+	if cc.restarts != 2 {
+		t.Errorf("draining restarted the map poll %d times in total, want 2", cc.restarts)
+	}
+	if _, _, draining := vipAppMarkers(cc.hi.App); !draining {
+		t.Errorf("Hostinfo sent while draining has App %q, want the draining marker", cc.hi.App)
 	}
 }

@@ -651,7 +651,28 @@ func (b *LocalBackend) updateVIPServiceSetLocked(prefs ipn.PrefsView, self tailc
 	}
 	b.logf("VIP service set: %q -> %q", b.vipServiceSet, set)
 	b.vipServiceSet = set
+	b.publishVIPMarkersLocked()
+}
+
+// mapPollRestarter is the fork's controlclient.Auto.RestartMapPoll.
+type mapPollRestarter interface {
+	RestartMapPoll()
+}
+
+// publishVIPMarkersLocked sends control the Hostinfo carrying the current
+// VIP markers (service set, draining) and restarts the map poll so control
+// passes it on to peers. Control applies a Hostinfo-only lite update to this
+// node but not to what peers see of it: measured on a test cluster, a
+// restarted ingress pod's service set stayed invisible to every peer for
+// minutes, which left its group with no spread, while a map stream reconnect
+// published it within seconds.
+//
+// b.mu must be held.
+func (b *LocalBackend) publishVIPMarkersLocked() {
 	b.doSetHostinfoFilterServicesLocked()
+	if r, ok := b.cc.(mapPollRestarter); ok {
+		r.RestartMapPoll()
+	}
 }
 
 // SetVIPDraining marks (or unmarks) this node as a draining Tailscale Service
@@ -664,7 +685,9 @@ func (b *LocalBackend) SetVIPDraining(draining bool) {
 		return
 	}
 	b.logf("VIP draining: %v", draining)
-	b.doSetHostinfoFilterServices()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.publishVIPMarkersLocked()
 }
 
 // addStickyServiceIPsLocked adds to localNetsB every Service IP this process
