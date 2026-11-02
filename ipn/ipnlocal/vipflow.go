@@ -689,32 +689,21 @@ func vipBaseApp(app string) string {
 	return base
 }
 
-// vipHostedServiceSet hashes the names of the Services this node advertises
-// and control has made it a host of (the ServiceHost capability, which is
-// also what lets its packet filter accept the Services' traffic). It is empty
-// when there are none. An ingress proxy withholds its advertisement until its
-// forwarding rules exist (containerboot's TS_INGRESS_DEFER_ADVERTISE), so a
-// non-empty set means the node forwards those Services.
-func vipHostedServiceSet(advertised []string, self tailcfg.NodeView) string {
-	if len(advertised) == 0 || !self.Valid() {
+// vipServiceSetOf hashes the names of the Services this node advertises. It
+// is empty when there are none. An ingress proxy withholds its advertisement
+// until its forwarding rules exist (containerboot's
+// TS_INGRESS_DEFER_ADVERTISE), so a non-empty set means the node forwards
+// those Services. It deliberately does not wait for control to make the node
+// a host of them (the ServiceHost capability): the advertisement is set
+// before the proxy first logs in, so the set rides in the Hostinfo of the
+// first connection, which control does pass on to peers (see
+// publishVIPMarkersLocked). Traffic that arrives in the second or so before
+// the capability does is dropped by the packet filter and retried.
+func vipServiceSetOf(advertised []string) string {
+	if len(advertised) == 0 {
 		return ""
 	}
-	hosted, err := tailcfg.UnmarshalNodeCapViewJSON[tailcfg.ServiceIPMappings](self.CapMap(), nodecap.ServiceHost)
-	if err != nil {
-		return ""
-	}
-	var names []string
-	for _, name := range advertised {
-		for _, sm := range hosted {
-			if len(sm[tailcfg.ServiceName(name)]) > 0 {
-				names = append(names, name)
-				break
-			}
-		}
-	}
-	if len(names) == 0 {
-		return ""
-	}
+	names := slices.Clone(advertised)
 	slices.Sort(names)
 	names = slices.Compact(names)
 	h := fnv.New32a()
@@ -729,12 +718,12 @@ func vipHostedServiceSet(advertised []string, self tailcfg.NodeView) string {
 // the new flows it no longer gets.
 //
 // b.mu must be held.
-func (b *LocalBackend) updateVIPServiceSetLocked(prefs ipn.PrefsView, self tailcfg.NodeView) {
+func (b *LocalBackend) updateVIPServiceSetLocked(prefs ipn.PrefsView) {
 	var advertised []string
 	if prefs.Valid() {
 		advertised = prefs.AdvertiseServices().AsSlice()
 	}
-	set := vipHostedServiceSet(advertised, self)
+	set := vipServiceSetOf(advertised)
 	if set == "" && b.vipDraining.Load() {
 		return
 	}
@@ -746,24 +735,33 @@ func (b *LocalBackend) updateVIPServiceSetLocked(prefs ipn.PrefsView, self tailc
 	b.publishVIPMarkersLocked()
 }
 
-// mapPollRestarter is the fork's controlclient.Auto.RestartMapPoll.
-type mapPollRestarter interface {
-	RestartMapPoll()
+// controlReconnecter is the fork's controlclient.Auto.ReconnectControl.
+type controlReconnecter interface {
+	ReconnectControl()
 }
 
 // publishVIPMarkersLocked sends control the Hostinfo carrying the current
-// VIP markers (service set, draining) and restarts the map poll so control
-// passes it on to peers. Control applies a Hostinfo-only lite update to this
-// node but not to what peers see of it: measured on a test cluster, a
-// restarted ingress pod's service set stayed invisible to every peer for
-// minutes, which left its group with no spread, while a map stream reconnect
-// published it within seconds.
+// VIP markers (service set, draining) and makes control pass it on to peers.
+// Control applies a Hostinfo-only update to this node but not to what peers
+// see of it: on a test cluster a restarted ingress pod's service set
+// stayed invisible to every peer for minutes, which left its group with no
+// spread, and a draining standby kept receiving new flows; restarting the map
+// stream did not help, dropping the control connection published it within
+// seconds. So once the node is connected (it has a netmap) the control
+// connection is dropped and re-established. Before that there is nothing to
+// do: the first connection already carries the Hostinfo, which is why the
+// service set is derived from the advertised Services alone and is in place
+// before an ingress proxy first logs in.
 //
 // b.mu must be held.
 func (b *LocalBackend) publishVIPMarkersLocked() {
 	b.doSetHostinfoFilterServicesLocked()
-	if r, ok := b.cc.(mapPollRestarter); ok {
-		r.RestartMapPoll()
+	if b.currentNode().NetMap() == nil {
+		return
+	}
+	if r, ok := b.cc.(controlReconnecter); ok {
+		b.logf("VIP markers changed; reconnecting to control so peers see them")
+		r.ReconnectControl()
 	}
 }
 

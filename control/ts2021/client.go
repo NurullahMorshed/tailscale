@@ -196,6 +196,21 @@ func (nc *Client) Close() error {
 	return nil
 }
 
+// CloseConns (Inworld fork) closes every live connection to the control
+// server but leaves the client usable: the next request dials a new one.
+func (nc *Client) CloseConns() {
+	nc.mu.Lock()
+	var live []*Conn
+	for _, c := range nc.connPool {
+		live = append(live, c)
+	}
+	nc.mu.Unlock()
+	for _, c := range live {
+		c.Close()
+	}
+	nc.Client.CloseIdleConnections()
+}
+
 // dial opens a new connection to tailcontrol, fetching the server noise key
 // if not cached.
 func (nc *Client) dial(ctx context.Context) (*Conn, error) {

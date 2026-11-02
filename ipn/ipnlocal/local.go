@@ -3476,7 +3476,7 @@ func (b *LocalBackend) updateFilterLocked(prefs ipn.PrefsView) {
 		}
 		b.addStickyServiceIPsLocked(&localNetsB, netMap.SelfNode)
 	}
-	b.updateVIPServiceSetLocked(prefs, cn.Self())
+	b.updateVIPServiceSetLocked(prefs)
 	if prefs.Valid() {
 		if buildfeatures.HasAdvertiseRoutes {
 			for _, r := range prefs.AdvertiseRoutes().All() {

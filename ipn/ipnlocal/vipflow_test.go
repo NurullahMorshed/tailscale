@@ -20,6 +20,8 @@ import (
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
+	"tailscale.com/types/netmap"
+	"tailscale.com/util/eventbus/eventbustest"
 )
 
 func TestVIPReplicaPrefix(t *testing.T) {
@@ -460,30 +462,16 @@ func TestVIPAppMarkers(t *testing.T) {
 	}
 }
 
-func TestVIPHostedServiceSet(t *testing.T) {
-	self := func(services ...string) tailcfg.NodeView {
-		m := tailcfg.ServiceIPMappings{}
-		for _, s := range services {
-			m[tailcfg.ServiceName(s)] = []netip.Addr{netip.MustParseAddr("100.100.0.1")}
-		}
-		j, err := json.Marshal(m)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return (&tailcfg.Node{CapMap: tailcfg.NodeCapMap{nodecap.ServiceHost: []tailcfg.RawMessage{tailcfg.RawMessage(j)}}}).View()
-	}
-	if got := vipHostedServiceSet(nil, self("svc:a")); got != "" {
+func TestVIPServiceSetOf(t *testing.T) {
+	if got := vipServiceSetOf(nil); got != "" {
 		t.Errorf("not advertising: got %q, want empty", got)
 	}
-	if got := vipHostedServiceSet([]string{"svc:a"}, self()); got != "" {
-		t.Errorf("advertised but not yet a host: got %q, want empty", got)
-	}
-	ab := vipHostedServiceSet([]string{"svc:b", "svc:a"}, self("svc:a", "svc:b"))
-	if ab == "" || ab != vipHostedServiceSet([]string{"svc:a", "svc:b"}, self("svc:b", "svc:a")) {
+	ab := vipServiceSetOf([]string{"svc:b", "svc:a"})
+	if ab == "" || ab != vipServiceSetOf([]string{"svc:a", "svc:b"}) {
 		t.Errorf("set must not depend on order: %q", ab)
 	}
-	if a := vipHostedServiceSet([]string{"svc:a", "svc:b"}, self("svc:a")); a == "" || a == ab {
-		t.Errorf("a replica not yet hosting svc:b must announce a different set: %q vs %q", a, ab)
+	if a := vipServiceSetOf([]string{"svc:a"}); a == "" || a == ab {
+		t.Errorf("a replica advertising fewer Services must announce a different set: %q vs %q", a, ab)
 	}
 }
 
@@ -541,75 +529,85 @@ func TestVIPFlowNewFlowsOnlyToServingReplicas(t *testing.T) {
 	}
 }
 
-func TestUpdateVIPServiceSetKeptWhileDraining(t *testing.T) {
-	m := tailcfg.ServiceIPMappings{"svc:a": {netip.MustParseAddr("100.100.0.1")}}
-	j, err := json.Marshal(m)
-	if err != nil {
-		t.Fatal(err)
+// reconnectingControl records ReconnectControl calls on top of the mock client.
+type reconnectingControl struct {
+	*mockControl
+	reconnects int
+}
+
+func (c *reconnectingControl) ReconnectControl() { c.reconnects++ }
+
+// newMarkerTestBackend is a LocalBackend with just enough to publish VIP
+// markers: a control client and a node backend, with or without a netmap.
+func newMarkerTestBackend(t *testing.T, connected bool) (*LocalBackend, *reconnectingControl) {
+	cc := &reconnectingControl{mockControl: newClient(t, controlclient.Options{Logf: t.Logf})}
+	b := &LocalBackend{logf: t.Logf, cc: cc, hostinfo: &tailcfg.Hostinfo{App: "k8s-operator-proxygroup-ingress"}}
+	nb := newNodeBackend(t.Context(), t.Logf, eventbustest.NewBus(t))
+	nb.ready()
+	if connected {
+		nb.SetNetMap(&netmap.NetworkMap{})
 	}
-	self := (&tailcfg.Node{CapMap: tailcfg.NodeCapMap{nodecap.ServiceHost: []tailcfg.RawMessage{tailcfg.RawMessage(j)}}}).View()
+	b.currentNodeAtomic.Store(nb)
+	return b, cc
+}
+
+func TestUpdateVIPServiceSetKeptWhileDraining(t *testing.T) {
 	advertising := (&ipn.Prefs{AdvertiseServices: []string{"svc:a"}}).View()
 	unadvertised := (&ipn.Prefs{}).View()
+	b, _ := newMarkerTestBackend(t, true)
 
-	b := &LocalBackend{logf: t.Logf}
-	b.updateVIPServiceSetLocked(advertising, self)
+	b.mu.Lock()
+	b.updateVIPServiceSetLocked(advertising)
 	set := b.vipServiceSet
+	b.mu.Unlock()
 	if set == "" {
-		t.Fatal("an advertised, hosted Service should produce a set")
+		t.Fatal("an advertised Service should produce a set")
 	}
-	b.vipDraining.Store(true)
-	b.updateVIPServiceSetLocked(unadvertised, self)
+	b.SetVIPDraining(true)
+	b.mu.Lock()
+	b.updateVIPServiceSetLocked(unadvertised)
+	b.mu.Unlock()
 	if b.vipServiceSet != set {
 		t.Errorf("draining replica dropped its set: %q, want %q", b.vipServiceSet, set)
 	}
-	b.vipDraining.Store(false)
-	b.updateVIPServiceSetLocked(unadvertised, self)
+	b.SetVIPDraining(false)
+	b.mu.Lock()
+	b.updateVIPServiceSetLocked(unadvertised)
+	b.mu.Unlock()
 	if b.vipServiceSet != "" {
 		t.Errorf("unadvertised replica that is not draining kept its set %q", b.vipServiceSet)
 	}
 }
 
-// restartingControl records RestartMapPoll calls on top of the mock client.
-type restartingControl struct {
-	*mockControl
-	restarts int
-}
-
-func (c *restartingControl) RestartMapPoll() { c.restarts++ }
-
-func TestVIPMarkersRestartMapPoll(t *testing.T) {
-	m := tailcfg.ServiceIPMappings{"svc:a": {netip.MustParseAddr("100.100.0.1")}}
-	j, err := json.Marshal(m)
-	if err != nil {
-		t.Fatal(err)
-	}
-	self := (&tailcfg.Node{CapMap: tailcfg.NodeCapMap{nodecap.ServiceHost: []tailcfg.RawMessage{tailcfg.RawMessage(j)}}}).View()
+func TestVIPMarkersReconnectOnceConnected(t *testing.T) {
 	advertising := (&ipn.Prefs{AdvertiseServices: []string{"svc:a"}}).View()
 
-	cc := &restartingControl{mockControl: newClient(t, controlclient.Options{Logf: t.Logf})}
-	b := &LocalBackend{logf: t.Logf, cc: cc, hostinfo: &tailcfg.Hostinfo{App: "k8s-operator-proxygroup-ingress"}}
-
+	// Before the first netmap (an ingress proxy advertising ahead of its
+	// first login) the set only goes into the Hostinfo: the first
+	// connection carries it.
+	b, cc := newMarkerTestBackend(t, false)
 	b.mu.Lock()
-	b.updateVIPServiceSetLocked(advertising, self)
+	b.updateVIPServiceSetLocked(advertising)
 	b.mu.Unlock()
-	if cc.restarts != 1 {
-		t.Fatalf("a new service set restarted the map poll %d times, want 1", cc.restarts)
+	if cc.reconnects != 0 {
+		t.Errorf("reconnected %d times before the node was connected", cc.reconnects)
 	}
 	if _, set, _ := vipAppMarkers(cc.hi.App); set == "" || set != b.vipServiceSet {
 		t.Errorf("Hostinfo sent with App %q, want the service set %q", cc.hi.App, b.vipServiceSet)
 	}
 
-	// Same set again: nothing sent, no restart.
+	// Once connected, a change reconnects so control publishes it.
+	b, cc = newMarkerTestBackend(t, true)
 	b.mu.Lock()
-	b.updateVIPServiceSetLocked(advertising, self)
+	b.updateVIPServiceSetLocked(advertising)
+	b.updateVIPServiceSetLocked(advertising) // unchanged: nothing more
 	b.mu.Unlock()
-	if cc.restarts != 1 {
-		t.Errorf("an unchanged service set restarted the map poll (%d)", cc.restarts)
+	if cc.reconnects != 1 {
+		t.Fatalf("a new service set reconnected %d times, want 1", cc.reconnects)
 	}
-
 	b.SetVIPDraining(true)
-	if cc.restarts != 2 {
-		t.Errorf("draining restarted the map poll %d times in total, want 2", cc.restarts)
+	if cc.reconnects != 2 {
+		t.Errorf("draining reconnected %d times in total, want 2", cc.reconnects)
 	}
 	if _, _, draining := vipAppMarkers(cc.hi.App); !draining {
 		t.Errorf("Hostinfo sent while draining has App %q, want the draining marker", cc.hi.App)
