@@ -4,11 +4,14 @@
 package ipnlocal
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"go4.org/netipx"
 	"net/netip"
 	"slices"
+	"sync"
 	"tailscale.com/control/controlclient"
 	"tailscale.com/envknob"
 	"tailscale.com/tailcfg/nodecap"
@@ -231,7 +234,6 @@ func TestVIPFlowLookupPinsAndSpreads(t *testing.T) {
 	src := &vipTestSource{peers: []tailcfg.NodeView{r0.view(), r1.view(), client.view()}}
 	now := time.Unix(1_700_000_000, 0)
 	tbl := newVIPFlowTable(logger.Discard, func() time.Time { return now })
-	tbl.spreadWarmup = 0 // spread is tested here, not the warm-up
 	tbl.rebuild(src)
 
 	// Unknown destination: not a VIP this table knows.
@@ -352,7 +354,6 @@ func TestVIPFlowDrainingReplicaTakesNoNewFlows(t *testing.T) {
 	src := &vipTestSource{peers: []tailcfg.NodeView{r0.view(), r1.view(), client.view()}}
 	now := time.Unix(1_700_000_000, 0)
 	tbl := newVIPFlowTable(logger.Discard, func() time.Time { return now })
-	tbl.spreadWarmup = 0 // spread is tested here, not the warm-up
 	tbl.rebuild(src)
 
 	// Pin some flows to replica1 while it is serving.
@@ -629,7 +630,6 @@ func TestVIPFlowResetsFlowsOfLostReplica(t *testing.T) {
 	r0.disco, r1.disco = key.NewDisco().Public(), key.NewDisco().Public()
 	src := &vipTestSource{peers: []tailcfg.NodeView{r0.view(), r1.view(), client.view()}}
 	tbl := newVIPFlowTable(logger.Discard, time.Now)
-	tbl.spreadWarmup = 0 // spread is tested here, not the warm-up
 	var injected [][]byte
 	tbl.inject = func(b []byte) error { injected = append(injected, b); return nil }
 	tbl.rebuild(src)
@@ -692,15 +692,31 @@ func TestVIPFlowResetsFlowsOfLostReplica(t *testing.T) {
 	}
 }
 
-func TestVIPFlowSpreadWarmup(t *testing.T) {
+func TestVIPFlowSpreadsOnlyToReachedReplicas(t *testing.T) {
 	r0, r1, _, _, client := newVIPTestNodes()
 	r0.vips = []netip.Addr{vipTestVIP}
 	r0.disco, r1.disco = key.NewDisco().Public(), key.NewDisco().Public()
 	src := &vipTestSource{peers: []tailcfg.NodeView{r0.view(), r1.view(), client.view()}}
-	now := time.Unix(1_700_000_000, 0)
-	tbl := newVIPFlowTable(logger.Discard, func() time.Time { return now })
-	tbl.rebuild(src)
+	tbl := newVIPFlowTable(logger.Discard, time.Now)
 
+	// replica1 answers pings only once answer[it] is set.
+	var mu sync.Mutex
+	answer := map[netip.Addr]bool{r0.addr: true}
+	pings := map[netip.Addr]int{}
+	tbl.ping = func(ctx context.Context, ip netip.Addr) error {
+		mu.Lock()
+		defer mu.Unlock()
+		pings[ip]++
+		if answer[ip] {
+			return nil
+		}
+		return errors.New("no pong")
+	}
+	setAnswer := func(ip netip.Addr, v bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		answer[ip] = v
+	}
 	spreadTo := func(base uint16) map[key.NodePublic]int {
 		seen := map[key.NodePublic]int{}
 		for port := base; port < base+64; port++ {
@@ -709,43 +725,70 @@ func TestVIPFlowSpreadWarmup(t *testing.T) {
 		}
 		return seen
 	}
-
-	// A replica that just became a candidate warms up: only the owner
-	// takes new flows.
-	if got := spreadTo(40000); got[r1.key] != 0 || got[r0.key] != 64 {
-		t.Fatalf("during the warm-up: %v, want every new flow on the owner", got)
-	}
-	// Afterwards new flows spread to it.
-	now = now.Add(vipSpreadWarmup)
-	if got := spreadTo(41000); got[r1.key] == 0 || got[r0.key] == 0 {
-		t.Fatalf("after the warm-up: %v, want both replicas", got)
+	waitReachable := func(k key.NodePublic) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); !tbl.reachable(k); time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("replica never became reachable")
+			}
+		}
 	}
 
-	// A rebuild with nothing changed keeps it warm.
 	tbl.rebuild(src)
-	if got := spreadTo(42000); got[r1.key] == 0 {
-		t.Fatalf("after an unchanged rebuild: %v, want replica1 still taking flows", got)
+	// Not answering yet: every new flow stays on the owner.
+	if got := spreadTo(40000); got[r1.key] != 0 || got[r0.key] != 64 {
+		t.Fatalf("before replica1 answers: %v, want every new flow on the owner", got)
+	}
+	// Once it answers, new flows spread to it.
+	setAnswer(r1.addr, true)
+	waitReachable(r1.key)
+	if got := spreadTo(41000); got[r1.key] == 0 || got[r0.key] == 0 {
+		t.Fatalf("after replica1 answers: %v, want both replicas", got)
+	}
+	// An unchanged rebuild keeps it reachable without probing again.
+	mu.Lock()
+	before := pings[r1.addr]
+	mu.Unlock()
+	tbl.rebuild(src)
+	mu.Lock()
+	after := pings[r1.addr]
+	mu.Unlock()
+	if !tbl.reachable(r1.key) || after != before {
+		t.Errorf("unchanged rebuild: reachable %v, pings %d -> %d; want reachable and no new ping", tbl.reachable(r1.key), before, after)
 	}
 
-	// replica1 restarts (new disco key): it warms up again.
+	// replica1 restarts (new disco key) and does not answer yet: no new
+	// flows until it does.
+	setAnswer(r1.addr, false)
 	r1.disco = key.NewDisco().Public()
 	src.peers = []tailcfg.NodeView{r0.view(), r1.view(), client.view()}
 	tbl.rebuild(src)
-	if got := spreadTo(43000); got[r1.key] != 0 {
-		t.Fatalf("right after a restart: %v, want no new flows on replica1", got)
+	if got := spreadTo(42000); got[r1.key] != 0 {
+		t.Fatalf("restarted replica1 not reached yet: %v, want no new flows on it", got)
 	}
-	now = now.Add(vipSpreadWarmup)
-	if got := spreadTo(44000); got[r1.key] == 0 {
-		t.Fatalf("after the restart's warm-up: %v, want replica1 taking flows", got)
+	setAnswer(r1.addr, true)
+	waitReachable(r1.key)
+	if got := spreadTo(43000); got[r1.key] == 0 {
+		t.Fatalf("restarted replica1 reached: %v, want it taking flows", got)
 	}
 
-	// The owner is never held back: after a failover to the restarted
-	// replica it takes every new flow at once.
+	// The owner is never held back, reached or not.
+	setAnswer(r1.addr, false)
 	r1.disco = key.NewDisco().Public()
 	r0.vips, r1.vips = nil, []netip.Addr{vipTestVIP}
 	src.peers = []tailcfg.NodeView{r0.view(), r1.view(), client.view()}
 	tbl.rebuild(src)
-	if got := spreadTo(45000); got[r1.key] == 0 {
-		t.Fatalf("a freshly restarted owner got no new flows: %v", got)
+	if got := spreadTo(44000); got[r1.key] == 0 {
+		t.Fatalf("an owner not yet reached got no new flows: %v", got)
+	}
+
+	// A replica that leaves the candidates (offline, and control has moved
+	// the VIP back) is no longer probed.
+	r0.vips, r1.vips = []netip.Addr{vipTestVIP}, nil
+	r1.offline = true
+	src.peers = []tailcfg.NodeView{r0.view(), r1.view(), client.view()}
+	tbl.rebuild(src)
+	if _, ok := tbl.reach.Load(r1.key); ok {
+		t.Error("an offline replica is still being probed")
 	}
 }

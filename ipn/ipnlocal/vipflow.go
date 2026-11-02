@@ -57,6 +57,7 @@ package ipnlocal
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -107,14 +108,15 @@ const (
 	// but not pinned until the sweeper makes room.
 	vipFlowMaxEntries  = 65536
 	vipFlowSweepPeriod = 30 * time.Second
-	// vipSpreadWarmup is how long a replica other than the owner must have
-	// been a matching candidate before it takes new flows. When a replica
+	// A replica other than the owner takes new flows only once a disco ping
+	// to it, over its current disco key, has been answered. When a replica
 	// restarts, this client learns its new disco key from the netmap seconds
 	// before magicsock has switched to it and found a path: on a test cluster
 	// the netmap update came at 22:16:33, magicsock took the
 	// key at :38 and had a path at :41, and the two new connections spread
-	// to the replica in that window timed out.
-	vipSpreadWarmup = 15 * time.Second
+	// to the replica in that window timed out. A pong proves the path.
+	vipReachPingTimeout = 3 * time.Second
+	vipReachRetry       = 2 * time.Second
 )
 
 var (
@@ -151,22 +153,17 @@ func (pin *vipFlowPin) noteAck(p *packet.Parsed) {
 type vipCandidates struct {
 	owner key.NodePublic   // the peer control currently maps the VIP to
 	peers []key.NodePublic // replicas that take new flows: online, serving the owner's Services, not draining, sorted
-	// readyAt is when each replica in peers other than the owner, still
-	// warming up (vipSpreadWarmup), starts taking new flows.
-	readyAt map[key.NodePublic]time.Time
 }
 
 // pick chooses the candidate for a new flow by hashing its tuple, among the
-// replicas that have finished warming up by now. With no replica taking new
-// flows (every one draining) it falls back to the owner.
-func (c *vipCandidates) pick(t flowtrack.Tuple, now time.Time) key.NodePublic {
-	peers := c.peers
-	if len(c.readyAt) > 0 {
-		peers = make([]key.NodePublic, 0, len(c.peers))
-		for _, k := range c.peers {
-			if k == c.owner || !now.Before(c.readyAt[k]) {
-				peers = append(peers, k)
-			}
+// replicas this client has confirmed it can reach (see reachable); the owner
+// always counts. With no replica taking new flows (every one draining) it
+// falls back to the owner.
+func (t *vipFlowTable) pick(c *vipCandidates, tuple flowtrack.Tuple) key.NodePublic {
+	peers := make([]key.NodePublic, 0, len(c.peers))
+	for _, k := range c.peers {
+		if k == c.owner || t.reachable(k) {
+			peers = append(peers, k)
 		}
 	}
 	if len(peers) == 0 {
@@ -176,11 +173,11 @@ func (c *vipCandidates) pick(t flowtrack.Tuple, now time.Time) key.NodePublic {
 		return peers[0]
 	}
 	h := fnv.New32a()
-	src := t.SrcAddr().As16()
+	src := tuple.SrcAddr().As16()
 	h.Write(src[:])
 	var ports [4]byte
-	ports[0], ports[1] = byte(t.SrcPort()>>8), byte(t.SrcPort())
-	ports[2], ports[3] = byte(t.DstPort()>>8), byte(t.DstPort())
+	ports[0], ports[1] = byte(tuple.SrcPort()>>8), byte(tuple.SrcPort())
+	ports[2], ports[3] = byte(tuple.DstPort()>>8), byte(tuple.DstPort())
 	h.Write(ports[:])
 	return peers[int(h.Sum32()%uint32(len(peers)))]
 }
@@ -210,20 +207,79 @@ type vipFlowTable struct {
 	// the tailnet (tstun.Wrapper.InjectInboundCopy); nil disables resets.
 	inject func([]byte) error
 
-	// spreadWarmup is vipSpreadWarmup, settable for tests. servingSince is
-	// when each replica became a candidate for new flows, with the disco
-	// key it had then (a new one means it restarted). Written by rebuild.
-	spreadWarmup time.Duration
-	servingSince map[key.NodePublic]vipServingMark
+	// ping sends a disco ping to a peer address and reports whether it was
+	// answered (LocalBackend.Ping); nil treats every replica as reachable.
+	ping func(ctx context.Context, ip netip.Addr) error
+	// reach is per replica (key.NodePublic) a *vipReach: whether this
+	// client has reached it over its current disco key.
+	reach sync.Map
 }
 
-type vipServingMark struct {
-	since time.Time
-	disco key.DiscoPublic
+// vipReach is one replica's reachability probe.
+type vipReach struct {
+	disco  key.DiscoPublic
+	ok     atomic.Bool
+	cancel context.CancelFunc
+}
+
+// reachable reports whether a ping to replica k over its current disco key
+// has been answered.
+func (t *vipFlowTable) reachable(k key.NodePublic) bool {
+	if t.ping == nil {
+		return true
+	}
+	v, ok := t.reach.Load(k)
+	return ok && v.(*vipReach).ok.Load()
+}
+
+// probeReach makes sure replica p is being probed over its current disco
+// key, and starts a probe when it is new or restarted.
+func (t *vipFlowTable) probeReach(p tailcfg.NodeView) {
+	if t.ping == nil || p.Addresses().Len() == 0 {
+		return
+	}
+	k, disco := p.Key(), p.DiscoKey()
+	if v, ok := t.reach.Load(k); ok {
+		if v.(*vipReach).disco == disco {
+			return
+		}
+		v.(*vipReach).cancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &vipReach{disco: disco, cancel: cancel}
+	t.reach.Store(k, r)
+	ip, name, start := p.Addresses().At(0).Addr(), p.Hostinfo().Hostname(), t.now()
+	go func() {
+		for ctx.Err() == nil {
+			pctx, pcancel := context.WithTimeout(ctx, vipReachPingTimeout)
+			err := t.ping(pctx, ip)
+			pcancel()
+			if err == nil {
+				r.ok.Store(true)
+				t.logf("replica %s reachable after %v; it takes new flows", name, t.now().Sub(start).Round(time.Millisecond))
+				return
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(vipReachRetry):
+			}
+		}
+	}()
+}
+
+// forgetReach stops probing replicas that are no longer candidates.
+func (t *vipFlowTable) forgetReach(keep map[key.NodePublic]bool) {
+	t.reach.Range(func(k, v any) bool {
+		if !keep[k.(key.NodePublic)] {
+			v.(*vipReach).cancel()
+			t.reach.Delete(k)
+		}
+		return true
+	})
 }
 
 func newVIPFlowTable(logf logger.Logf, now func() time.Time) *vipFlowTable {
-	t := &vipFlowTable{logf: logger.WithPrefix(logf, "vipflow: "), now: now, spreadWarmup: vipSpreadWarmup}
+	t := &vipFlowTable{logf: logger.WithPrefix(logf, "vipflow: "), now: now}
 	t.static = parseVIPPeersEnv(vipFlowPeersEnv())
 	if len(t.static) > 0 {
 		t.logf("static candidates: %v", t.static)
@@ -297,7 +353,7 @@ func (t *vipFlowTable) lookup(dst netip.Addr, pkt []byte) (key.NodePublic, bool)
 	}
 	peer := c.owner
 	if p.TCPFlags&packet.TCPSyn != 0 && p.TCPFlags&packet.TCPAck == 0 {
-		peer = c.pick(tuple, now)
+		peer = t.pick(c, tuple)
 		if peer != c.owner {
 			metricVIPFlowSpread.Add(1)
 		}
@@ -482,8 +538,7 @@ func (t *vipFlowTable) rebuild(src vipPeerSource) (changed []key.NodePublic) {
 		names:    map[key.NodePublic]string{},
 		disco:    map[key.NodePublic]key.DiscoPublic{},
 	}
-	now := t.now()
-	serving := map[key.NodePublic]vipServingMark{}
+	probing := map[key.NodePublic]bool{}
 	for vip, owner := range owners {
 		cands := map[key.NodePublic]tailcfg.NodeView{owner.Key(): owner}
 		for _, p := range vipSiblings(owner, peers) {
@@ -541,17 +596,9 @@ func (t *vipFlowTable) rebuild(src vipPeerSource) (changed []key.NodePublic) {
 			}
 			if k == owner.Key() || fromStatic[k] || (set != "" && set == ownerSet) {
 				c.peers = append(c.peers, k)
-				mark, ok := t.servingSince[k]
-				if !ok || mark.disco != p.DiscoKey() {
-					mark = vipServingMark{since: now, disco: p.DiscoKey()}
-				}
-				serving[k] = mark
-				if k != owner.Key() && t.spreadWarmup > 0 {
-					if c.readyAt == nil {
-						c.readyAt = map[key.NodePublic]time.Time{}
-					}
-					c.readyAt[k] = mark.since.Add(t.spreadWarmup)
-				}
+				// The owner too: it may stop being one and stay a candidate.
+				t.probeReach(p)
+				probing[k] = true
 			}
 		}
 		slices.SortFunc(c.peers, func(a, b key.NodePublic) int { return a.Compare(b) })
@@ -561,7 +608,7 @@ func (t *vipFlowTable) rebuild(src vipPeerSource) (changed []key.NodePublic) {
 		slices.SortFunc(snap.peerVIPs[k], func(a, b netip.Prefix) int { return a.Addr().Compare(b.Addr()) })
 	}
 
-	t.servingSince = serving
+	t.forgetReach(probing)
 	old := t.snap.Swap(snap)
 	var oldPeerVIPs map[key.NodePublic][]netip.Prefix
 	if old != nil {

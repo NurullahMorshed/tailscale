@@ -642,6 +642,16 @@ func NewLocalBackend(logf logger.Logf, logID logid.PublicID, sys *tsd.System, lo
 		if tunWrap, ok := b.sys.Tun.GetOK(); ok {
 			b.vipFlows.inject = tunWrap.InjectInboundCopy
 		}
+		b.vipFlows.ping = func(ctx context.Context, ip netip.Addr) error {
+			res, err := b.Ping(ctx, ip, tailcfg.PingDisco, 0)
+			if err != nil {
+				return err
+			}
+			if res.Err != "" {
+				return errors.New(res.Err)
+			}
+			return nil
+		}
 		go b.vipFlows.run(ctx.Done())
 		b.logf("VIP flow pinning enabled (TS_VIP_FLOW_PIN)")
 	}
