@@ -231,6 +231,7 @@ func TestVIPFlowLookupPinsAndSpreads(t *testing.T) {
 	src := &vipTestSource{peers: []tailcfg.NodeView{r0.view(), r1.view(), client.view()}}
 	now := time.Unix(1_700_000_000, 0)
 	tbl := newVIPFlowTable(logger.Discard, func() time.Time { return now })
+	tbl.spreadWarmup = 0 // spread is tested here, not the warm-up
 	tbl.rebuild(src)
 
 	// Unknown destination: not a VIP this table knows.
@@ -351,6 +352,7 @@ func TestVIPFlowDrainingReplicaTakesNoNewFlows(t *testing.T) {
 	src := &vipTestSource{peers: []tailcfg.NodeView{r0.view(), r1.view(), client.view()}}
 	now := time.Unix(1_700_000_000, 0)
 	tbl := newVIPFlowTable(logger.Discard, func() time.Time { return now })
+	tbl.spreadWarmup = 0 // spread is tested here, not the warm-up
 	tbl.rebuild(src)
 
 	// Pin some flows to replica1 while it is serving.
@@ -627,6 +629,7 @@ func TestVIPFlowResetsFlowsOfLostReplica(t *testing.T) {
 	r0.disco, r1.disco = key.NewDisco().Public(), key.NewDisco().Public()
 	src := &vipTestSource{peers: []tailcfg.NodeView{r0.view(), r1.view(), client.view()}}
 	tbl := newVIPFlowTable(logger.Discard, time.Now)
+	tbl.spreadWarmup = 0 // spread is tested here, not the warm-up
 	var injected [][]byte
 	tbl.inject = func(b []byte) error { injected = append(injected, b); return nil }
 	tbl.rebuild(src)
@@ -686,5 +689,63 @@ func TestVIPFlowResetsFlowsOfLostReplica(t *testing.T) {
 	tbl.rebuild(src)
 	if len(injected) != len(on[r0.key]) {
 		t.Errorf("offline replica: injected %d resets, want %d", len(injected), len(on[r0.key]))
+	}
+}
+
+func TestVIPFlowSpreadWarmup(t *testing.T) {
+	r0, r1, _, _, client := newVIPTestNodes()
+	r0.vips = []netip.Addr{vipTestVIP}
+	r0.disco, r1.disco = key.NewDisco().Public(), key.NewDisco().Public()
+	src := &vipTestSource{peers: []tailcfg.NodeView{r0.view(), r1.view(), client.view()}}
+	now := time.Unix(1_700_000_000, 0)
+	tbl := newVIPFlowTable(logger.Discard, func() time.Time { return now })
+	tbl.rebuild(src)
+
+	spreadTo := func(base uint16) map[key.NodePublic]int {
+		seen := map[key.NodePublic]int{}
+		for port := base; port < base+64; port++ {
+			k, _ := tbl.lookup(vipTestVIP, tcp4(client.addr, vipTestVIP, port, 80, packet.TCPSyn))
+			seen[k]++
+		}
+		return seen
+	}
+
+	// A replica that just became a candidate warms up: only the owner
+	// takes new flows.
+	if got := spreadTo(40000); got[r1.key] != 0 || got[r0.key] != 64 {
+		t.Fatalf("during the warm-up: %v, want every new flow on the owner", got)
+	}
+	// Afterwards new flows spread to it.
+	now = now.Add(vipSpreadWarmup)
+	if got := spreadTo(41000); got[r1.key] == 0 || got[r0.key] == 0 {
+		t.Fatalf("after the warm-up: %v, want both replicas", got)
+	}
+
+	// A rebuild with nothing changed keeps it warm.
+	tbl.rebuild(src)
+	if got := spreadTo(42000); got[r1.key] == 0 {
+		t.Fatalf("after an unchanged rebuild: %v, want replica1 still taking flows", got)
+	}
+
+	// replica1 restarts (new disco key): it warms up again.
+	r1.disco = key.NewDisco().Public()
+	src.peers = []tailcfg.NodeView{r0.view(), r1.view(), client.view()}
+	tbl.rebuild(src)
+	if got := spreadTo(43000); got[r1.key] != 0 {
+		t.Fatalf("right after a restart: %v, want no new flows on replica1", got)
+	}
+	now = now.Add(vipSpreadWarmup)
+	if got := spreadTo(44000); got[r1.key] == 0 {
+		t.Fatalf("after the restart's warm-up: %v, want replica1 taking flows", got)
+	}
+
+	// The owner is never held back: after a failover to the restarted
+	// replica it takes every new flow at once.
+	r1.disco = key.NewDisco().Public()
+	r0.vips, r1.vips = nil, []netip.Addr{vipTestVIP}
+	src.peers = []tailcfg.NodeView{r0.view(), r1.view(), client.view()}
+	tbl.rebuild(src)
+	if got := spreadTo(45000); got[r1.key] == 0 {
+		t.Fatalf("a freshly restarted owner got no new flows: %v", got)
 	}
 }

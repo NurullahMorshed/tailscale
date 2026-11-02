@@ -107,6 +107,14 @@ const (
 	// but not pinned until the sweeper makes room.
 	vipFlowMaxEntries  = 65536
 	vipFlowSweepPeriod = 30 * time.Second
+	// vipSpreadWarmup is how long a replica other than the owner must have
+	// been a matching candidate before it takes new flows. When a replica
+	// restarts, this client learns its new disco key from the netmap seconds
+	// before magicsock has switched to it and found a path: on a test cluster
+	// the netmap update came at 22:16:33, magicsock took the
+	// key at :38 and had a path at :41, and the two new connections spread
+	// to the replica in that window timed out.
+	vipSpreadWarmup = 15 * time.Second
 )
 
 var (
@@ -143,16 +151,29 @@ func (pin *vipFlowPin) noteAck(p *packet.Parsed) {
 type vipCandidates struct {
 	owner key.NodePublic   // the peer control currently maps the VIP to
 	peers []key.NodePublic // replicas that take new flows: online, serving the owner's Services, not draining, sorted
+	// readyAt is when each replica in peers other than the owner, still
+	// warming up (vipSpreadWarmup), starts taking new flows.
+	readyAt map[key.NodePublic]time.Time
 }
 
-// pick chooses the candidate for a new flow by hashing its tuple. With no
-// replica taking new flows (every one draining) it falls back to the owner.
-func (c *vipCandidates) pick(t flowtrack.Tuple) key.NodePublic {
-	if len(c.peers) == 0 {
+// pick chooses the candidate for a new flow by hashing its tuple, among the
+// replicas that have finished warming up by now. With no replica taking new
+// flows (every one draining) it falls back to the owner.
+func (c *vipCandidates) pick(t flowtrack.Tuple, now time.Time) key.NodePublic {
+	peers := c.peers
+	if len(c.readyAt) > 0 {
+		peers = make([]key.NodePublic, 0, len(c.peers))
+		for _, k := range c.peers {
+			if k == c.owner || !now.Before(c.readyAt[k]) {
+				peers = append(peers, k)
+			}
+		}
+	}
+	if len(peers) == 0 {
 		return c.owner
 	}
-	if len(c.peers) == 1 {
-		return c.peers[0]
+	if len(peers) == 1 {
+		return peers[0]
 	}
 	h := fnv.New32a()
 	src := t.SrcAddr().As16()
@@ -161,7 +182,7 @@ func (c *vipCandidates) pick(t flowtrack.Tuple) key.NodePublic {
 	ports[0], ports[1] = byte(t.SrcPort()>>8), byte(t.SrcPort())
 	ports[2], ports[3] = byte(t.DstPort()>>8), byte(t.DstPort())
 	h.Write(ports[:])
-	return c.peers[int(h.Sum32()%uint32(len(c.peers)))]
+	return peers[int(h.Sum32()%uint32(len(peers)))]
 }
 
 // vipSnapshot is the immutable per-netmap view the packet path reads.
@@ -188,10 +209,21 @@ type vipFlowTable struct {
 	// inject delivers a packet to the local network stack as if it came from
 	// the tailnet (tstun.Wrapper.InjectInboundCopy); nil disables resets.
 	inject func([]byte) error
+
+	// spreadWarmup is vipSpreadWarmup, settable for tests. servingSince is
+	// when each replica became a candidate for new flows, with the disco
+	// key it had then (a new one means it restarted). Written by rebuild.
+	spreadWarmup time.Duration
+	servingSince map[key.NodePublic]vipServingMark
+}
+
+type vipServingMark struct {
+	since time.Time
+	disco key.DiscoPublic
 }
 
 func newVIPFlowTable(logf logger.Logf, now func() time.Time) *vipFlowTable {
-	t := &vipFlowTable{logf: logger.WithPrefix(logf, "vipflow: "), now: now}
+	t := &vipFlowTable{logf: logger.WithPrefix(logf, "vipflow: "), now: now, spreadWarmup: vipSpreadWarmup}
 	t.static = parseVIPPeersEnv(vipFlowPeersEnv())
 	if len(t.static) > 0 {
 		t.logf("static candidates: %v", t.static)
@@ -265,7 +297,7 @@ func (t *vipFlowTable) lookup(dst netip.Addr, pkt []byte) (key.NodePublic, bool)
 	}
 	peer := c.owner
 	if p.TCPFlags&packet.TCPSyn != 0 && p.TCPFlags&packet.TCPAck == 0 {
-		peer = c.pick(tuple)
+		peer = c.pick(tuple, now)
 		if peer != c.owner {
 			metricVIPFlowSpread.Add(1)
 		}
@@ -450,6 +482,8 @@ func (t *vipFlowTable) rebuild(src vipPeerSource) (changed []key.NodePublic) {
 		names:    map[key.NodePublic]string{},
 		disco:    map[key.NodePublic]key.DiscoPublic{},
 	}
+	now := t.now()
+	serving := map[key.NodePublic]vipServingMark{}
 	for vip, owner := range owners {
 		cands := map[key.NodePublic]tailcfg.NodeView{owner.Key(): owner}
 		for _, p := range vipSiblings(owner, peers) {
@@ -507,6 +541,17 @@ func (t *vipFlowTable) rebuild(src vipPeerSource) (changed []key.NodePublic) {
 			}
 			if k == owner.Key() || fromStatic[k] || (set != "" && set == ownerSet) {
 				c.peers = append(c.peers, k)
+				mark, ok := t.servingSince[k]
+				if !ok || mark.disco != p.DiscoKey() {
+					mark = vipServingMark{since: now, disco: p.DiscoKey()}
+				}
+				serving[k] = mark
+				if k != owner.Key() && t.spreadWarmup > 0 {
+					if c.readyAt == nil {
+						c.readyAt = map[key.NodePublic]time.Time{}
+					}
+					c.readyAt[k] = mark.since.Add(t.spreadWarmup)
+				}
 			}
 		}
 		slices.SortFunc(c.peers, func(a, b key.NodePublic) int { return a.Compare(b) })
@@ -516,6 +561,7 @@ func (t *vipFlowTable) rebuild(src vipPeerSource) (changed []key.NodePublic) {
 		slices.SortFunc(snap.peerVIPs[k], func(a, b netip.Prefix) int { return a.Addr().Compare(b.Addr()) })
 	}
 
+	t.servingSince = serving
 	old := t.snap.Swap(snap)
 	var oldPeerVIPs map[key.NodePublic][]netip.Prefix
 	if old != nil {
