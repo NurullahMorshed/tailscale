@@ -249,3 +249,74 @@ func TestProxyGroupScaleStatus(t *testing.T) {
 		t.Errorf("status.selector = %q, want %q", got.Status.Selector, want)
 	}
 }
+
+func TestProxyGroupIngressReadinessProbe(t *testing.T) {
+	setup := func(t *testing.T, probe bool, pcEnv []tsapi.Env) (*ProxyGroupReconciler, client.Client) {
+		t.Helper()
+		pc := &tsapi.ProxyClass{
+			ObjectMeta: metav1.ObjectMeta{Name: "pc", Generation: 1},
+			Spec: tsapi.ProxyClassSpec{StatefulSet: &tsapi.StatefulSet{Pod: &tsapi.Pod{
+				TailscaleContainer: &tsapi.Container{Env: pcEnv},
+			}}},
+		}
+		fc := fake.NewClientBuilder().
+			WithScheme(tsapi.GlobalScheme).
+			WithObjects(pc).
+			WithStatusSubresource(pc, &tsapi.ProxyGroup{}).
+			Build()
+		mustUpdateStatus(t, fc, "", pc.Name, func(p *tsapi.ProxyClass) {
+			p.Status.Conditions = []metav1.Condition{{Type: string(tsapi.ProxyClassReady), Status: metav1.ConditionTrue, ObservedGeneration: 1}}
+		})
+		zl, _ := zap.NewDevelopment()
+		return &ProxyGroupReconciler{
+			tsNamespace:           tsNamespace,
+			tsProxyImage:          testProxyImage,
+			k8sProxyImage:         testProxyImage,
+			Client:                fc,
+			log:                   zl.Sugar(),
+			clients:               tsclient.NewProvider(&fakeTSClient{}),
+			clock:                 tstest.NewClock(tstest.ClockOpts{}),
+			reissuer:              tailscaled.NewReissuer(),
+			ingressReadinessProbe: probe,
+		}, fc
+	}
+	probeOf := func(t *testing.T, r *ProxyGroupReconciler, fc client.Client, typ tsapi.ProxyGroupType) *corev1.Probe {
+		t.Helper()
+		pg := &tsapi.ProxyGroup{
+			ObjectMeta: metav1.ObjectMeta{Name: "pg-" + string(typ), UID: types.UID("uid-" + string(typ))},
+			Spec:       tsapi.ProxyGroupSpec{Type: typ, ProxyClass: "pc", Replicas: new(int32(0))},
+		}
+		mustCreate(t, fc, pg)
+		expectReconciled(t, r, "", pg.Name)
+		sts := &appsv1.StatefulSet{}
+		if err := fc.Get(t.Context(), client.ObjectKey{Namespace: tsNamespace, Name: pg.Name}, sts); err != nil {
+			t.Fatalf("get StatefulSet: %v", err)
+		}
+		for _, c := range sts.Spec.Template.Spec.Containers {
+			if isMainContainer(&c) {
+				return c.ReadinessProbe
+			}
+		}
+		t.Fatal("no tailscale container")
+		return nil
+	}
+
+	r, fc := setup(t, true, nil)
+	p := probeOf(t, r, fc, tsapi.ProxyGroupTypeIngress)
+	if p == nil || p.HTTPGet == nil || p.HTTPGet.Path != "/readyz" || p.HTTPGet.Port.IntValue() != defaultLocalAddrPort {
+		t.Errorf("ingress readiness probe = %+v, want GET /readyz on port %d", p, defaultLocalAddrPort)
+	}
+	if p := probeOf(t, r, fc, tsapi.ProxyGroupTypeEgress); p != nil && p.HTTPGet != nil && p.HTTPGet.Path == "/readyz" {
+		t.Errorf("egress Pods got the ingress readiness probe: %+v", p)
+	}
+
+	r, fc = setup(t, false, nil)
+	if p := probeOf(t, r, fc, tsapi.ProxyGroupTypeIngress); p != nil {
+		t.Errorf("probe disabled, but ingress Pods got %+v", p)
+	}
+
+	r, fc = setup(t, true, []tsapi.Env{{Name: "TS_LOCAL_ADDR_PORT", Value: "127.0.0.1:9999"}})
+	if p := probeOf(t, r, fc, tsapi.ProxyGroupTypeIngress); p != nil {
+		t.Errorf("ProxyClass moved the local port, but ingress Pods got %+v", p)
+	}
+}

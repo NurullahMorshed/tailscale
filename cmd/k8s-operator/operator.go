@@ -106,6 +106,7 @@ func main() {
 		ingressUpdateStrategyRaw    = defaultEnv("PROXYGROUP_INGRESS_UPDATE_STRATEGY", "")
 		ingressTerminationGraceRaw  = defaultEnv("PROXYGROUP_INGRESS_TERMINATION_GRACE_SECONDS", "")
 		ingressTerminationGraceSecs *int64
+		ingressReadinessProbe       = defaultBool("PROXYGROUP_INGRESS_READINESS_PROBE", false)
 	)
 
 	var opts []kzap.Opts
@@ -196,6 +197,7 @@ func main() {
 
 		ingressUpdateStrategy:                ingressUpdateStrategy,
 		ingressTerminationGracePeriodSeconds: ingressTerminationGraceSecs,
+		ingressReadinessProbe:                ingressReadinessProbe,
 	})
 }
 
@@ -795,6 +797,7 @@ func runReconcilers(opts reconcilerOpts) {
 
 			ingressUpdateStrategy:                opts.ingressUpdateStrategy,
 			ingressTerminationGracePeriodSeconds: opts.ingressTerminationGracePeriodSeconds,
+			ingressReadinessProbe:                opts.ingressReadinessProbe,
 		})
 	if err != nil {
 		startlog.Fatalf("could not create ProxyGroup reconciler: %v", err)
@@ -875,6 +878,11 @@ type reconcilerOpts struct {
 	// StatefulSets. nil leaves the Kubernetes default (30s). Set via the
 	// PROXYGROUP_INGRESS_TERMINATION_GRACE_SECONDS env var.
 	ingressTerminationGracePeriodSeconds *int64
+	// ingressReadinessProbe adds a readiness probe on the proxy image's
+	// /readyz to ingress ProxyGroup Pods (our proxy fork serves it; a stock
+	// image does not, and its Pods would never become Ready). Set via the
+	// PROXYGROUP_INGRESS_READINESS_PROBE env var.
+	ingressReadinessProbe bool
 }
 
 func isManagedResource(o client.Object) bool {

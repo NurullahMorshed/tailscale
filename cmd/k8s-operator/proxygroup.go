@@ -122,6 +122,9 @@ type ProxyGroupReconciler struct {
 	// untouched.
 	ingressUpdateStrategy                appsv1.StatefulSetUpdateStrategyType
 	ingressTerminationGracePeriodSeconds *int64
+	// ingressReadinessProbe adds the /readyz readiness probe to ingress
+	// Pods; see applyIngressReadinessProbe.
+	ingressReadinessProbe bool
 
 	// perNodeShrinkSince is when each per-node ProxyGroup first had fewer
 	// eligible nodes than replicas; see proxygroup_pernode.go. Protected by mu.
@@ -481,6 +484,13 @@ func (r *ProxyGroupReconciler) maybeProvision(ctx context.Context, tsClient tscl
 		}
 		if r.ingressTerminationGracePeriodSeconds != nil {
 			ss.Spec.Template.Spec.TerminationGracePeriodSeconds = new(*r.ingressTerminationGracePeriodSeconds)
+		}
+		if r.ingressReadinessProbe {
+			if hasLocalAddrPortSet(proxyClass) {
+				logger.Warnf("ProxyClass %s sets TS_LOCAL_ADDR_PORT; not adding the ingress readiness probe, which expects the proxy on port %d", proxyClass.Name, defaultLocalAddrPort)
+			} else {
+				applyIngressReadinessProbe(ss)
+			}
 		}
 	}
 
