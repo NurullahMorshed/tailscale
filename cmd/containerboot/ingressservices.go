@@ -10,6 +10,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -94,6 +95,13 @@ type ingressProxy struct {
 	drainTimeout time.Duration
 	// drainPoll is how often drain re-counts the forwarded connections.
 	drainPoll time.Duration
+	// peersFn reads tailscaled's status with peers, so drain can tell
+	// whether another replica still serves this proxy's Services; nil
+	// skips that check.
+	peersFn func(context.Context) (*ipnstate.Status, error)
+	// orphanGrace is how long drain waits, with no other replica serving
+	// any of the Services, before it gives up on draining.
+	orphanGrace time.Duration
 	// resetHold is how long shutdown keeps the Pod alive after making the
 	// remaining forwarded connections reset, so that their clients receive
 	// the RST. 0 disables the reset.
@@ -332,6 +340,7 @@ func (p *ingressProxy) drain(ctx context.Context) {
 	poll := cmp.Or(p.drainPoll, time.Second)
 	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
+	var orphanSince time.Time
 	for n > 0 {
 		select {
 		case <-ctx.Done():
@@ -339,12 +348,63 @@ func (p *ingressProxy) drain(ctx context.Context) {
 			return
 		case <-ticker.C:
 		}
+		// Draining only helps while another replica serves the Services.
+		// When none does (every replica is shutting down at once, or this
+		// is the only one), the Services are down until this Pod's
+		// replacement comes up, and clients have already dropped the
+		// flows pinned here: waiting out the drain only delays that.
+		if served, err := p.servedElsewhere(ctx); err == nil && !served {
+			if orphanSince.IsZero() {
+				orphanSince = time.Now()
+			} else if time.Since(orphanSince) >= p.orphanGrace {
+				log.Printf("ingress proxy: no other replica has served these Services for %s; ending the drain with %d forwarded connections left", p.orphanGrace, n)
+				return
+			}
+		} else {
+			orphanSince = time.Time{}
+		}
 		if n, err = p.forwardedConnections(); err != nil {
 			log.Printf("ingress proxy: error counting forwarded connections, stopping drain: %v", err)
 			return
 		}
 	}
 	log.Printf("ingress proxy: drained")
+}
+
+// servedElsewhere reports whether a peer holds the address of any of the
+// configured Services, that is, whether control has given one of them to
+// another replica. It reports an error when it cannot tell.
+func (p *ingressProxy) servedElsewhere(ctx context.Context) (bool, error) {
+	if p.peersFn == nil {
+		return false, errors.New("no status source")
+	}
+	cfgs := p.configured.Load()
+	if cfgs == nil {
+		return false, errors.New("nothing configured")
+	}
+	vips := map[netip.Addr]bool{}
+	for _, c := range *cfgs {
+		for _, m := range []*ingressservices.Mapping{c.IPv4Mapping, c.IPv6Mapping} {
+			if m != nil && m.TailscaleServiceIP.IsValid() {
+				vips[m.TailscaleServiceIP] = true
+			}
+		}
+	}
+	st, err := p.peersFn(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, ps := range st.Peer {
+		if ps.AllowedIPs == nil {
+			continue
+		}
+		for _, pfx := range ps.AllowedIPs.All() {
+			if pfx.IsSingleIP() && vips[pfx.Addr()] {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 // resetForwardedConnections makes the kernel answer every TCP segment that a
@@ -586,6 +646,8 @@ type ingressProxyOpts struct {
 	conntrackPath string // defaults to /proc/net/nf_conntrack
 	// statusFn reads tailscaled's status for the readiness endpoint.
 	statusFn func(context.Context) (*ipnstate.Status, error)
+	// peersFn reads tailscaled's status with peers for the drain.
+	peersFn func(context.Context) (*ipnstate.Status, error)
 }
 
 // configure sets the ingress proxy's configuration. It is called once on start
@@ -605,9 +667,12 @@ func (p *ingressProxy) configure(opts ingressProxyOpts) {
 	p.resetHold = opts.resetHold
 	p.tcpResetMode = opts.tcpResetMode
 	p.statusFn = opts.statusFn
+	p.peersFn = opts.peersFn
+	p.orphanGrace = 10 * time.Second
 	p.conntrackPath = cmp.Or(opts.conntrackPath, "/proc/net/nf_conntrack")
 	if d, err := time.ParseDuration(testSleepDuration); err == nil && d > 0 {
 		p.drainPoll = d
+		p.orphanGrace = d
 		if p.resetHold > 0 {
 			p.resetHold = d
 		}

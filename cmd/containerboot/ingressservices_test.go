@@ -28,6 +28,8 @@ import (
 	"tailscale.com/kube/kubeclient"
 	klc "tailscale.com/kube/localclient"
 	"tailscale.com/tailcfg"
+	"tailscale.com/types/key"
+	"tailscale.com/types/views"
 	"tailscale.com/util/linuxfw"
 )
 
@@ -663,6 +665,64 @@ func TestDrain(t *testing.T) {
 		}
 		if strings.Contains(out, "ingress proxy: drained") {
 			t.Errorf("drain reported drained after timing out:\n%s", out)
+		}
+	})
+
+	peers := func(allowed ...string) func(context.Context) (*ipnstate.Status, error) {
+		return func(context.Context) (*ipnstate.Status, error) {
+			var pfxs []netip.Prefix
+			for _, a := range allowed {
+				pfxs = append(pfxs, netip.MustParsePrefix(a))
+			}
+			v := views.SliceOf(pfxs)
+			return &ipnstate.Status{Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+				key.NewNode().Public(): {AllowedIPs: &v},
+			}}, nil
+		}
+	}
+
+	t.Run("no_other_replica_serves", func(t *testing.T) {
+		logs := captureLog(t)
+		p := newDrainTestProxy(t, cfgs)
+		p.drainPoll = 10 * time.Millisecond
+		p.orphanGrace = 50 * time.Millisecond
+		p.drainTimeout = time.Hour
+		p.peersFn = peers("100.64.2.2/32") // a peer, but not holding the Service
+		writeConntrack(t, p.conntrackPath, ctFwdEstablished)
+		start := time.Now()
+		p.drain(context.Background())
+		if d := time.Since(start); d > 5*time.Second {
+			t.Errorf("drain took %v, want it to end once no other replica serves", d)
+		}
+		if want := "ingress proxy: no other replica has served these Services for 50ms; ending the drain with 1 forwarded connections left"; !strings.Contains(logs.String(), want) {
+			t.Errorf("log %q missing from output:\n%s", want, logs.String())
+		}
+	})
+
+	t.Run("sibling_serves", func(t *testing.T) {
+		logs := captureLog(t)
+		p := newDrainTestProxy(t, cfgs)
+		p.drainPoll = 10 * time.Millisecond
+		p.orphanGrace = 20 * time.Millisecond
+		p.drainTimeout = 300 * time.Millisecond
+		p.peersFn = peers("100.64.2.2/32", "100.64.1.1/32")
+		writeConntrack(t, p.conntrackPath, ctFwdEstablished)
+		p.drain(context.Background())
+		if want := "ingress proxy: drain timed out with 1 forwarded connections left"; !strings.Contains(logs.String(), want) {
+			t.Errorf("log %q missing from output:\n%s", want, logs.String())
+		}
+	})
+
+	t.Run("status_error_keeps_draining", func(t *testing.T) {
+		logs := captureLog(t)
+		p := newDrainTestProxy(t, cfgs)
+		p.drainPoll = 10 * time.Millisecond
+		p.drainTimeout = 200 * time.Millisecond
+		p.peersFn = func(context.Context) (*ipnstate.Status, error) { return nil, errors.New("boom") }
+		writeConntrack(t, p.conntrackPath, ctFwdEstablished)
+		p.drain(context.Background())
+		if want := "ingress proxy: drain timed out"; !strings.Contains(logs.String(), want) {
+			t.Errorf("log %q missing from output:\n%s", want, logs.String())
 		}
 	})
 

@@ -122,7 +122,10 @@
 //     their flows to a replica keep using it after it unadvertises. Unset or
 //     0 disables the wait, because the Pod's terminationGracePeriodSeconds
 //     must cover it plus about 30s: set it only together with a longer
-//     grace, or the kubelet kills tailscaled mid-drain.
+//     grace, or the kubelet kills tailscaled mid-drain. The wait ends after
+//     10s when no other replica holds any of the Services (all replicas
+//     shutting down at once, or a single replica): nothing serves them
+//     until this Pod's replacement comes up, so the drain only delays it.
 //   - TS_INGRESS_RESET_HOLD: fork-only, only meaningful together with
 //     TS_INGRESS_PROXIES_CONFIG_PATH. After the drain, answer every segment
 //     that tailnet clients still send on an established forwarded connection
@@ -610,6 +613,7 @@ func run() error {
 			conntrackPath:     filepath.Join(cfg.Root, "proc/net/nf_conntrack"),
 			tcpResetMode:      func(ctx context.Context) error { return setTCPResetMode(ctx, client) },
 			statusFn:          client.StatusWithoutPeers,
+			peersFn:           client.Status,
 		})
 		if err := ip.reconcileAdvertisement(bootCtx); err != nil {
 			return fmt.Errorf("ingress proxy: error withholding Tailscale Service advertisement: %w", err)
