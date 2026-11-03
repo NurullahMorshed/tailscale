@@ -107,6 +107,7 @@ func main() {
 		ingressTerminationGraceRaw  = defaultEnv("PROXYGROUP_INGRESS_TERMINATION_GRACE_SECONDS", "")
 		ingressTerminationGraceSecs *int64
 		ingressReadinessProbe       = defaultBool("PROXYGROUP_INGRESS_READINESS_PROBE", false)
+		egressTerminationGraceRaw   = defaultEnv("PROXYGROUP_EGRESS_TERMINATION_GRACE_SECONDS", "")
 	)
 
 	var opts []kzap.Opts
@@ -125,15 +126,13 @@ func main() {
 	if err != nil {
 		zlog.Fatalf("invalid PROXYGROUP_INGRESS_UPDATE_STRATEGY: %v", err)
 	}
-	if ingressTerminationGraceRaw != "" {
-		secs, err := strconv.ParseInt(ingressTerminationGraceRaw, 10, 64)
-		if err != nil {
-			zlog.Fatalf("invalid PROXYGROUP_INGRESS_TERMINATION_GRACE_SECONDS %q: %v", ingressTerminationGraceRaw, err)
-		}
-		if secs <= 0 {
-			zlog.Fatalf("invalid PROXYGROUP_INGRESS_TERMINATION_GRACE_SECONDS %q: must be greater than 0", ingressTerminationGraceRaw)
-		}
-		ingressTerminationGraceSecs = &secs
+	ingressTerminationGraceSecs, err = parseGraceSeconds(ingressTerminationGraceRaw)
+	if err != nil {
+		zlog.Fatalf("invalid PROXYGROUP_INGRESS_TERMINATION_GRACE_SECONDS: %v", err)
+	}
+	egressTerminationGraceSecs, err := parseGraceSeconds(egressTerminationGraceRaw)
+	if err != nil {
+		zlog.Fatalf("invalid PROXYGROUP_EGRESS_TERMINATION_GRACE_SECONDS: %v", err)
 	}
 
 	if tsNamespace == "" {
@@ -198,7 +197,24 @@ func main() {
 		ingressUpdateStrategy:                ingressUpdateStrategy,
 		ingressTerminationGracePeriodSeconds: ingressTerminationGraceSecs,
 		ingressReadinessProbe:                ingressReadinessProbe,
+		egressTerminationGracePeriodSeconds:  egressTerminationGraceSecs,
 	})
+}
+
+// parseGraceSeconds parses a termination grace period in whole seconds; ""
+// leaves the Kubernetes default (nil).
+func parseGraceSeconds(raw string) (*int64, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	secs, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("%q: %w", raw, err)
+	}
+	if secs <= 0 {
+		return nil, fmt.Errorf("%q: must be greater than 0", raw)
+	}
+	return &secs, nil
 }
 
 // parseIngressUpdateStrategy parses the PROXYGROUP_INGRESS_UPDATE_STRATEGY
@@ -798,6 +814,7 @@ func runReconcilers(opts reconcilerOpts) {
 			ingressUpdateStrategy:                opts.ingressUpdateStrategy,
 			ingressTerminationGracePeriodSeconds: opts.ingressTerminationGracePeriodSeconds,
 			ingressReadinessProbe:                opts.ingressReadinessProbe,
+			egressTerminationGracePeriodSeconds:  opts.egressTerminationGracePeriodSeconds,
 		})
 	if err != nil {
 		startlog.Fatalf("could not create ProxyGroup reconciler: %v", err)
@@ -878,6 +895,11 @@ type reconcilerOpts struct {
 	// StatefulSets. nil leaves the Kubernetes default (30s). Set via the
 	// PROXYGROUP_INGRESS_TERMINATION_GRACE_SECONDS env var.
 	ingressTerminationGracePeriodSeconds *int64
+	// egressTerminationGracePeriodSeconds is the same for egress ProxyGroup
+	// StatefulSets: it must cover the proxy's TS_EGRESS_DRAIN_TIMEOUT plus
+	// the wait for cluster traffic to stop reaching the Pod. Set via the
+	// PROXYGROUP_EGRESS_TERMINATION_GRACE_SECONDS env var.
+	egressTerminationGracePeriodSeconds *int64
 	// ingressReadinessProbe adds a readiness probe on the proxy image's
 	// /readyz to ingress ProxyGroup Pods (our proxy fork serves it; a stock
 	// image does not, and its Pods would never become Ready). Set via the

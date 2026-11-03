@@ -1591,6 +1591,53 @@ func TestProxyGroupIngressUpdateStrategy(t *testing.T) {
 			t.Errorf("ingress StatefulSet TerminationGracePeriodSeconds = %d, want nil", *got)
 		}
 	})
+
+	t.Run("egress_grace", func(t *testing.T) {
+		const egressGrace int64 = 330
+		r, fc := newReconciler(t, appsv1.OnDeleteStatefulSetStrategyType, new(int64(360)))
+		r.egressTerminationGracePeriodSeconds = new(egressGrace)
+		sts := reconcileAndGetSTS(t, r, fc, egressPG("test-egress-grace"))
+		if got := sts.Spec.Template.Spec.TerminationGracePeriodSeconds; got == nil || *got != egressGrace {
+			t.Errorf("egress StatefulSet TerminationGracePeriodSeconds = %v, want %d", got, egressGrace)
+		}
+		if got := sts.Spec.UpdateStrategy.Type; got != "" {
+			t.Errorf("egress StatefulSet UpdateStrategy.Type = %q, want empty: the egress grace must not change how egress rolls", got)
+		}
+		sts = reconcileAndGetSTS(t, r, fc, ingressPG("test-ingress-grace"))
+		if got := sts.Spec.Template.Spec.TerminationGracePeriodSeconds; got == nil || *got != 360 {
+			t.Errorf("ingress StatefulSet TerminationGracePeriodSeconds = %v, want its own 360", got)
+		}
+		sts = reconcileAndGetSTS(t, r, fc, apiServerPG("test-apiserver-grace"))
+		if got := sts.Spec.Template.Spec.TerminationGracePeriodSeconds; got != nil {
+			t.Errorf("kube-apiserver StatefulSet TerminationGracePeriodSeconds = %d, want nil", *got)
+		}
+	})
+}
+
+func TestParseGraceSeconds(t *testing.T) {
+	for _, tc := range []struct {
+		in      string
+		want    int64
+		wantErr bool
+	}{
+		{in: ""},
+		{in: "330", want: 330},
+		{in: "0", wantErr: true},
+		{in: "-5", wantErr: true},
+		{in: "5m", wantErr: true},
+	} {
+		got, err := parseGraceSeconds(tc.in)
+		if (err != nil) != tc.wantErr {
+			t.Errorf("parseGraceSeconds(%q) error = %v, want error %v", tc.in, err, tc.wantErr)
+			continue
+		}
+		if tc.want == 0 && got != nil && !tc.wantErr {
+			t.Errorf("parseGraceSeconds(%q) = %d, want nil", tc.in, *got)
+		}
+		if tc.want != 0 && (got == nil || *got != tc.want) {
+			t.Errorf("parseGraceSeconds(%q) = %v, want %d", tc.in, got, tc.want)
+		}
+	}
 }
 
 func TestKubeAPIServerStatusConditionFlow(t *testing.T) {

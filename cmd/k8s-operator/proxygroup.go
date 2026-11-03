@@ -122,6 +122,10 @@ type ProxyGroupReconciler struct {
 	// untouched.
 	ingressUpdateStrategy                appsv1.StatefulSetUpdateStrategyType
 	ingressTerminationGracePeriodSeconds *int64
+	// egressTerminationGracePeriodSeconds is the Pod termination grace for
+	// egress StatefulSets, so their proxies can drain (TS_EGRESS_DRAIN_TIMEOUT);
+	// nil leaves the default. Their RollingUpdate strategy is unchanged.
+	egressTerminationGracePeriodSeconds *int64
 	// ingressReadinessProbe adds the /readyz readiness probe to ingress
 	// Pods; see applyIngressReadinessProbe.
 	ingressReadinessProbe bool
@@ -492,6 +496,10 @@ func (r *ProxyGroupReconciler) maybeProvision(ctx context.Context, tsClient tscl
 				applyIngressReadinessProbe(ss)
 			}
 		}
+	}
+
+	if pg.Spec.Type == tsapi.ProxyGroupTypeEgress && r.egressTerminationGracePeriodSeconds != nil {
+		ss.Spec.Template.Spec.TerminationGracePeriodSeconds = new(*r.egressTerminationGracePeriodSeconds)
 	}
 
 	if _, err := createOrUpdate(ctx, r.Client, r.tsNamespace, ss, func(s *appsv1.StatefulSet) {
