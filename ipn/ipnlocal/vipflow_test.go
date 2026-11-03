@@ -804,3 +804,35 @@ func TestVIPFlowSpreadsOnlyToReachedReplicas(t *testing.T) {
 		t.Error("an offline replica is still being probed")
 	}
 }
+
+func TestVIPFlowNewConnectionIgnoresStalePin(t *testing.T) {
+	r0, r1, _, _, client := newVIPTestNodes()
+	r0.vips = []netip.Addr{vipTestVIP}
+	src := &vipTestSource{peers: []tailcfg.NodeView{r0.view(), r1.view(), client.view()}}
+	tbl := newVIPFlowTable(logger.Discard, time.Now)
+	tbl.rebuild(src)
+
+	// A connection pinned to replica1 closes; its pin lingers.
+	var port uint16
+	for port = 40000; port < 40064; port++ {
+		if k, _ := tbl.lookup(vipTestVIP, tcp4(client.addr, vipTestVIP, port, 80, packet.TCPSyn)); k == r1.key {
+			break
+		}
+	}
+	tbl.lookup(vipTestVIP, tcp4(client.addr, vipTestVIP, port, 80, packet.TCPFin|packet.TCPAck))
+
+	// replica1 starts draining. Its pinned flows keep going to it...
+	r1.app = vipMarkedApp(vipBaseApp(r1.app), vipTestServiceSet, true)
+	src.peers = []tailcfg.NodeView{r0.view(), r1.view(), client.view()}
+	tbl.rebuild(src)
+	if k, _ := tbl.lookup(vipTestVIP, tcp4(client.addr, vipTestVIP, port, 80, packet.TCPAck)); k != r1.key {
+		t.Fatal("a packet of the pinned flow left the draining replica")
+	}
+	// ...but a new connection reusing the same tuple is placed afresh.
+	if k, _ := tbl.lookup(vipTestVIP, tcp4(client.addr, vipTestVIP, port, 80, packet.TCPSyn)); k != r0.key {
+		t.Errorf("a new connection on a reused tuple followed the stale pin to the draining replica")
+	}
+	if k, _ := tbl.lookup(vipTestVIP, tcp4(client.addr, vipTestVIP, port, 80, packet.TCPAck)); k != r0.key {
+		t.Errorf("the new connection's next packet left the replica it was placed on")
+	}
+}

@@ -331,7 +331,20 @@ func (t *vipFlowTable) lookup(dst netip.Addr, pkt []byte) (key.NodePublic, bool)
 	}
 	tuple := tupleOf(p)
 	now := t.now()
-	if v, ok := t.flows.Load(tuple); ok {
+	isSyn := p.TCPFlags&packet.TCPSynAck == packet.TCPSyn
+	v, ok := t.flows.Load(tuple)
+	if ok && isSyn {
+		// A new connection that reuses the tuple of an earlier one whose
+		// pin has not expired yet (closing pins live on for
+		// vipFlowClosingTTL): place it afresh. Following the old pin sent
+		// it to a replica that had since stopped taking new flows, which
+		// refused the SYN.
+		// A retransmitted SYN of the same connection is placed the same way
+		// again by the hash.
+		t.evict(tuple)
+		ok = false
+	}
+	if ok {
 		pin := v.(*vipFlowPin)
 		if p.TCPFlags&packet.TCPRst != 0 {
 			t.evict(tuple)
@@ -353,7 +366,7 @@ func (t *vipFlowTable) lookup(dst netip.Addr, pkt []byte) (key.NodePublic, bool)
 		metricVIPFlowEvictedDead.Add(1)
 	}
 	peer := c.owner
-	if p.TCPFlags&packet.TCPSyn != 0 && p.TCPFlags&packet.TCPAck == 0 {
+	if isSyn {
 		peer = t.pick(c, tuple)
 		if peer != c.owner {
 			metricVIPFlowSpread.Add(1)
