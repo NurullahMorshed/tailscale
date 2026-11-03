@@ -6,7 +6,6 @@
 package main
 
 import (
-	"bufio"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -20,7 +19,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -285,34 +283,18 @@ func (p *ingressProxy) forwardedConnections() (int, error) {
 	if len(clusterIPs) == 0 {
 		return 0, nil
 	}
-	f, err := os.Open(p.conntrackPath)
+	entries, err := establishedTCP(p.conntrackPath)
 	if err != nil {
 		return 0, err
 	}
-	defer f.Close()
 	n := 0
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		// ipv4 2 tcp 6 431999 ESTABLISHED src=... dst=... sport=... dport=... src=... dst=... ...
-		fields := strings.Fields(sc.Text())
-		if len(fields) < 6 || fields[2] != "tcp" || fields[5] != "ESTABLISHED" {
-			continue
-		}
-		for _, field := range fields[6:] {
-			k, v, ok := strings.Cut(field, "=")
-			if !ok || (k != "src" && k != "dst") {
-				continue
-			}
-			// The kernel prints IPv6 addresses uncompressed, which
-			// ParseAddr accepts.
-			if a, err := netip.ParseAddr(v); err == nil && clusterIPs[a.Unmap()] {
+	for _, e := range entries {
+		for _, a := range []netip.Addr{e.origSrc, e.origDst, e.replySrc, e.replyDst} {
+			if clusterIPs[a] {
 				n++
 				break
 			}
 		}
-	}
-	if err := sc.Err(); err != nil {
-		return 0, err
 	}
 	return n, nil
 }

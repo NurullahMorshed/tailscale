@@ -617,6 +617,9 @@ func TestForwardedConnections(t *testing.T) {
 	}
 
 	t.Run("missing_table", func(t *testing.T) {
+		// No text table and no netlink dump either: the count is unknown.
+		defer func(f func() ([]ctEntry, error)) { conntrackDump = f }(conntrackDump)
+		conntrackDump = func() ([]ctEntry, error) { return nil, errors.New("netlink unavailable") }
 		p := newDrainTestProxy(t, v4)
 		if _, err := p.forwardedConnections(); err == nil {
 			t.Error("forwardedConnections() with no conntrack table: want error, got nil")

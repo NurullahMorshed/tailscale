@@ -6,12 +6,9 @@
 package main
 
 import (
-	"bufio"
 	"fmt"
 	"io"
 	"log"
-	"os"
-	"strings"
 )
 
 // forwardedConnectionsMetric is the number of established TCP connections an
@@ -27,41 +24,17 @@ const forwardedConnectionsMetric = "tailscale_proxy_forwarded_tcp_connections"
 // own connections (health checks, tailscaled to control) are not rewritten
 // and are not counted.
 func countDNATedConnections(path string) (int, error) {
-	f, err := os.Open(path)
+	entries, err := establishedTCP(path)
 	if err != nil {
 		return 0, err
 	}
-	defer f.Close()
 	n := 0
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		// ipv4 2 tcp 6 431999 ESTABLISHED src=A dst=B sport=.. dport=.. src=C dst=D sport=.. dport=.. [ASSURED] ...
-		fields := strings.Fields(sc.Text())
-		if len(fields) < 6 || fields[2] != "tcp" || fields[5] != "ESTABLISHED" {
-			continue
-		}
-		var origDst, replySrc string
-		srcs := 0
-		for _, field := range fields[6:] {
-			k, v, ok := strings.Cut(field, "=")
-			if !ok {
-				continue
-			}
-			switch {
-			case k == "src":
-				srcs++
-				if srcs == 2 {
-					replySrc = v
-				}
-			case k == "dst" && srcs == 1:
-				origDst = v
-			}
-		}
-		if origDst != "" && replySrc != "" && origDst != replySrc {
+	for _, e := range entries {
+		if e.origDst.IsValid() && e.replySrc.IsValid() && e.origDst != e.replySrc {
 			n++
 		}
 	}
-	return n, sc.Err()
+	return n, nil
 }
 
 // forwardedConnectionsMetricWriter returns a /metrics extra that reports
