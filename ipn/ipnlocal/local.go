@@ -643,7 +643,7 @@ func NewLocalBackend(logf logger.Logf, logID logid.PublicID, sys *tsd.System, lo
 			b.vipFlows.inject = tunWrap.InjectInboundCopy
 		}
 		b.vipFlows.ping = func(ctx context.Context, ip netip.Addr) error {
-			res, err := b.Ping(ctx, ip, tailcfg.PingDisco, 0)
+			res, err := b.Ping(ctx, ip, tailcfg.PingTSMP, 0)
 			if err != nil {
 				return err
 			}

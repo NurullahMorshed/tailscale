@@ -108,13 +108,17 @@ const (
 	// but not pinned until the sweeper makes room.
 	vipFlowMaxEntries  = 65536
 	vipFlowSweepPeriod = 30 * time.Second
-	// A replica other than the owner takes new flows only once a disco ping
-	// to it, over its current disco key, has been answered. When a replica
-	// restarts, this client learns its new disco key from the netmap seconds
-	// before magicsock has switched to it and found a path: on a test cluster
-	// the netmap update came at 22:16:33, magicsock took the
-	// key at :38 and had a path at :41, and the two new connections spread
-	// to the replica in that window timed out. A pong proves the path.
+	// A replica takes new flows only once a TSMP ping to it (carried over
+	// WireGuard, like the flows) has been answered since it last became a
+	// candidate or restarted. When a replica restarts, this client learns
+	// its new disco key from the netmap before magicsock can reach it: on
+	// a test cluster the netmap update came at 22:16:33, magicsock
+	// took the key at :38 and had a path at :41, and the two new connections
+	// spread to the replica in that window timed out. A disco ping is not
+	// enough: magicsock keeps the old disco key until it hears from the
+	// peer, so a restarted replica that no flow reaches was never answered
+	//. A TSMP ping makes magicsock contact the
+	// replica, which is what updates the key and finds a path.
 	vipReachPingTimeout = 3 * time.Second
 	vipReachRetry       = 2 * time.Second
 )
@@ -208,11 +212,11 @@ type vipFlowTable struct {
 	// the tailnet (tstun.Wrapper.InjectInboundCopy); nil disables resets.
 	inject func([]byte) error
 
-	// ping sends a disco ping to a peer address and reports whether it was
+	// ping sends a TSMP ping to a peer address and reports whether it was
 	// answered (LocalBackend.Ping); nil treats every replica as reachable.
 	ping func(ctx context.Context, ip netip.Addr) error
 	// reach is per replica (key.NodePublic) a *vipReach: whether this
-	// client has reached it over its current disco key.
+	// client has reached it since it last became a candidate.
 	reach sync.Map
 }
 
@@ -223,8 +227,8 @@ type vipReach struct {
 	cancel context.CancelFunc
 }
 
-// reachable reports whether a ping to replica k over its current disco key
-// has been answered.
+// reachable reports whether a ping to replica k has been answered since it
+// last became a candidate or restarted.
 func (t *vipFlowTable) reachable(k key.NodePublic) bool {
 	if t.ping == nil {
 		return true
@@ -233,8 +237,8 @@ func (t *vipFlowTable) reachable(k key.NodePublic) bool {
 	return ok && v.(*vipReach).ok.Load()
 }
 
-// probeReach makes sure replica p is being probed over its current disco
-// key, and starts a probe when it is new or restarted.
+// probeReach makes sure replica p is being probed, and starts a probe when it
+// is new or restarted (its disco key changed).
 func (t *vipFlowTable) probeReach(p tailcfg.NodeView) {
 	if t.ping == nil || p.Addresses().Len() == 0 {
 		return
