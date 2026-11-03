@@ -98,9 +98,15 @@ const vipServiceSetAppMarker = "+svc."
 
 const (
 	// vipFlowIdleTTL is how long a pin outlives the last packet seen on
-	// its flow. Consumers behind an Istio keepalive DestinationRule probe
-	// every 10s, so a live flow never goes quiet this long.
-	vipFlowIdleTTL = 15 * time.Minute
+	// its flow. Once it is gone, the flow's next packet goes to the owner,
+	// which does not know the connection and resets it, so the pin has to
+	// outlive any idle period a client keeps a connection open through
+	// (database and gRPC pools without TCP keepalive). The kernel keeps
+	// such a connection in conntrack for days; a pin costs about 100 bytes.
+	vipFlowIdleTTL = 24 * time.Hour
+	// vipFlowTrimAge is the idle age above which pins are dropped early
+	// once the table is nearly full, so that new flows can still be pinned.
+	vipFlowTrimAge = 15 * time.Minute
 	// vipFlowClosingTTL bounds a pin after a FIN was seen on its flow,
 	// long enough for the closing handshake's final segments.
 	vipFlowClosingTTL = 30 * time.Second
@@ -119,9 +125,24 @@ const (
 	// peer, so a restarted replica that no flow reaches was never answered
 	//. A TSMP ping makes magicsock contact the
 	// replica, which is what updates the key and finds a path.
+	vipReachMaxMisses   = 3
 	vipReachPingTimeout = 3 * time.Second
 	vipReachRetry       = 2 * time.Second
+	// Once reached, every replica is pinged every vipReachInterval for as
+	// long as it may hold flows. After vipReachMaxMisses unanswered pings in
+	// a row (about 15s) it takes no new flows and the flows pinned to it are
+	// reset, until it answers again. Control's own verdict is far slower or
+	// never comes: a replica whose node went silent stayed Online for about
+	// 100s, and one whose data path broke while its control connection held
+	// stayed Online throughout.
+	vipReachInterval = 5 * time.Second
 )
+
+// vipReachTimings are a table's probe timings, the constants above unless a
+// test shortens them.
+type vipReachTimings struct {
+	pingTimeout, retry, interval time.Duration
+}
 
 var (
 	metricVIPFlowPinned      = clientmetric.NewCounter("localbackend_vipflow_pinned")
@@ -214,7 +235,8 @@ type vipFlowTable struct {
 
 	// ping sends a TSMP ping to a peer address and reports whether it was
 	// answered (LocalBackend.Ping); nil treats every replica as reachable.
-	ping func(ctx context.Context, ip netip.Addr) error
+	ping    func(ctx context.Context, ip netip.Addr) error
+	timings vipReachTimings
 	// reach is per replica (key.NodePublic) a *vipReach: whether this
 	// client has reached it since it last became a candidate.
 	reach sync.Map
@@ -227,8 +249,9 @@ type vipReach struct {
 	cancel context.CancelFunc
 }
 
-// reachable reports whether a ping to replica k has been answered since it
-// last became a candidate or restarted.
+// reachable reports whether replica k answers: a ping to it has been
+// answered since it last became a candidate or restarted, and it has not
+// missed vipReachMaxMisses pings in a row since.
 func (t *vipFlowTable) reachable(k key.NodePublic) bool {
 	if t.ping == nil {
 		return true
@@ -254,22 +277,48 @@ func (t *vipFlowTable) probeReach(p tailcfg.NodeView) {
 	r := &vipReach{disco: disco, cancel: cancel}
 	t.reach.Store(k, r)
 	ip, name, start := p.Addresses().At(0).Addr(), p.Hostinfo().Hostname(), t.now()
-	go func() {
-		for ctx.Err() == nil {
-			pctx, pcancel := context.WithTimeout(ctx, vipReachPingTimeout)
-			err := t.ping(pctx, ip)
-			pcancel()
-			if err == nil {
-				r.ok.Store(true)
-				t.logf("replica %s reachable after %v; it takes new flows", name, t.now().Sub(start).Round(time.Millisecond))
-				return
+	go t.watchReach(ctx, r, k, ip, name, start, t.timings)
+}
+
+// watchReach pings replica k until ctx is done: every vipReachRetry until it
+// first answers, then every vipReachInterval. It marks the replica
+// unreachable after vipReachMaxMisses misses in a row, resetting the flows
+// pinned to it, and reachable again on the next answer.
+func (t *vipFlowTable) watchReach(ctx context.Context, r *vipReach, k key.NodePublic, ip netip.Addr, name string, start time.Time, tm vipReachTimings) {
+	reached, misses := false, 0
+	for ctx.Err() == nil {
+		pctx, pcancel := context.WithTimeout(ctx, tm.pingTimeout)
+		err := t.ping(pctx, ip)
+		pcancel()
+		if ctx.Err() != nil {
+			return
+		}
+		wait := tm.retry
+		switch {
+		case err == nil:
+			misses = 0
+			if !r.ok.Swap(true) {
+				if reached {
+					t.logf("replica %s answers again; it takes new flows", name)
+				} else {
+					t.logf("replica %s reachable after %v; it takes new flows", name, t.now().Sub(start).Round(time.Millisecond))
+				}
 			}
-			select {
-			case <-ctx.Done():
-			case <-time.After(vipReachRetry):
+			reached = true
+			wait = tm.interval
+		case reached:
+			misses++
+			if misses == vipReachMaxMisses && r.ok.Swap(false) {
+				t.logf("replica %s missed %d pings in a row; it takes no new flows until it answers", name, misses)
+				t.resetPinned(map[key.NodePublic]bool{k: true}, map[key.NodePublic]string{k: name})
 			}
 		}
-	}()
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+	}
 }
 
 // forgetReach stops probing replicas that are no longer candidates.
@@ -285,6 +334,7 @@ func (t *vipFlowTable) forgetReach(keep map[key.NodePublic]bool) {
 
 func newVIPFlowTable(logf logger.Logf, now func() time.Time) *vipFlowTable {
 	t := &vipFlowTable{logf: logger.WithPrefix(logf, "vipflow: "), now: now}
+	t.timings = vipReachTimings{pingTimeout: vipReachPingTimeout, retry: vipReachRetry, interval: vipReachInterval}
 	t.static = parseVIPPeersEnv(vipFlowPeersEnv())
 	if len(t.static) > 0 {
 		t.logf("static candidates: %v", t.static)
@@ -456,13 +506,13 @@ func (t *vipFlowTable) extraAllowedIPs(k key.NodePublic) []netip.Prefix {
 func (t *vipFlowTable) sweep() (evicted int) {
 	snap := t.snap.Load()
 	now := t.now().UnixNano()
-	over := t.nflows.Load() > vipFlowMaxEntries
+	over := t.nflows.Load() > vipFlowMaxEntries*9/10
 	t.flows.Range(func(k, v any) bool {
 		pin := v.(*vipFlowPin)
 		age := time.Duration(now - pin.lastSeen.Load())
 		drop := age > vipFlowIdleTTL ||
 			(pin.closing.Load() && age > vipFlowClosingTTL) ||
-			(over && age > vipFlowIdleTTL/2)
+			(over && age > vipFlowTrimAge)
 		if !drop && snap != nil {
 			if _, live := snap.peerVIPs[pin.peer]; !live {
 				drop = true
@@ -607,16 +657,20 @@ func (t *vipFlowTable) rebuild(src vipPeerSource) (changed []key.NodePublic) {
 				// to it; one that drops out of here, even as the owner
 				// control has not moved the VIP away from yet, is lost.
 				snap.disco[k] = p.DiscoKey()
+				// Every online replica is watched, a draining one too:
+				// flows pinned to one whose node goes silent are reset
+				// once it stops answering, long before control calls it
+				// offline.
+				t.probeReach(p)
+				probing[k] = true
 			}
 			_, set, draining := vipAppMarkers(p.Hostinfo().App())
 			if draining {
 				continue
 			}
 			if k == owner.Key() || fromStatic[k] || (set != "" && set == ownerSet) {
-				c.peers = append(c.peers, k)
 				// The owner too: it may stop being one and stay a candidate.
-				t.probeReach(p)
-				probing[k] = true
+				c.peers = append(c.peers, k)
 			}
 		}
 		slices.SortFunc(c.peers, func(a, b key.NodePublic) int { return a.Compare(b) })

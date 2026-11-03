@@ -335,7 +335,7 @@ func TestVIPFlowLookupPinsAndSpreads(t *testing.T) {
 	if _, ok := tbl.flows.Load(flowTupleFor(client.addr, pinnedTo1)); !ok {
 		t.Error("active pin evicted before its idle TTL")
 	}
-	now = now.Add(vipFlowIdleTTL)
+	now = now.Add(vipFlowIdleTTL + time.Second)
 	tbl.sweep()
 	if n := tbl.nflows.Load(); n != 0 {
 		t.Errorf("pins after idle TTL = %d, want 0", n)
@@ -699,6 +699,8 @@ func TestVIPFlowSpreadsOnlyToReachedReplicas(t *testing.T) {
 	src := &vipTestSource{peers: []tailcfg.NodeView{r0.view(), r1.view(), client.view()}}
 	tbl := newVIPFlowTable(logger.Discard, time.Now)
 
+	defer tbl.forgetReach(nil)
+
 	// replica1 answers pings only once answer[it] is set.
 	var mu sync.Mutex
 	answer := map[netip.Addr]bool{r0.addr: true}
@@ -802,6 +804,125 @@ func TestVIPFlowSpreadsOnlyToReachedReplicas(t *testing.T) {
 	tbl.rebuild(src)
 	if _, ok := tbl.reach.Load(r1.key); ok {
 		t.Error("an offline replica is still being probed")
+	}
+}
+
+// A replica that stops answering pings, while control still calls it online
+// (its node went silent, or only its data path broke), takes no new flows,
+// and the flows pinned to it are reset; once it answers again it takes new
+// flows again.
+func TestVIPFlowReplicaThatStopsAnswering(t *testing.T) {
+	r0, r1, _, _, client := newVIPTestNodes()
+	r0.vips = []netip.Addr{vipTestVIP}
+	r0.disco, r1.disco = key.NewDisco().Public(), key.NewDisco().Public()
+	src := &vipTestSource{peers: []tailcfg.NodeView{r0.view(), r1.view(), client.view()}}
+	tbl := newVIPFlowTable(logger.Discard, time.Now)
+	tbl.timings = vipReachTimings{pingTimeout: 50 * time.Millisecond, retry: 5 * time.Millisecond, interval: 5 * time.Millisecond}
+	var mu sync.Mutex
+	answer := map[netip.Addr]bool{r0.addr: true, r1.addr: true}
+	var injected [][]byte
+	tbl.ping = func(ctx context.Context, ip netip.Addr) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if answer[ip] {
+			return nil
+		}
+		return errors.New("no pong")
+	}
+	tbl.inject = func(b []byte) error {
+		mu.Lock()
+		defer mu.Unlock()
+		injected = append(injected, b)
+		return nil
+	}
+	setAnswer := func(ip netip.Addr, v bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		answer[ip] = v
+	}
+	waitFor := func(what string, cond func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); !cond(); time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting until %s", what)
+			}
+		}
+	}
+	defer tbl.forgetReach(nil)
+
+	tbl.rebuild(src)
+	waitFor("both replicas are reached", func() bool { return tbl.reachable(r0.key) && tbl.reachable(r1.key) })
+	on := map[key.NodePublic][]uint16{}
+	for port := uint16(40000); port < 40032; port++ {
+		k, _ := tbl.lookup(vipTestVIP, tcp4(client.addr, vipTestVIP, port, 80, packet.TCPSyn))
+		tbl.lookup(vipTestVIP, tcp4Ack(client.addr, vipTestVIP, port, 80, packet.TCPAck, uint32(port)*1000))
+		on[k] = append(on[k], port)
+	}
+	if len(on[r1.key]) == 0 {
+		t.Fatalf("no flow on replica1: %v", on)
+	}
+
+	// replica1 goes silent; the netmap does not change.
+	setAnswer(r1.addr, false)
+	waitFor("replica1 is unreachable", func() bool { return !tbl.reachable(r1.key) })
+	waitFor("its flows are reset", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(injected) == len(on[r1.key])
+	})
+	for _, port := range on[r1.key] {
+		if _, ok := tbl.flows.Load(flowTupleFor(client.addr, port)); ok {
+			t.Errorf("flow on port %d still pinned to the silent replica", port)
+		}
+	}
+	for _, port := range on[r0.key] {
+		if _, ok := tbl.flows.Load(flowTupleFor(client.addr, port)); !ok {
+			t.Errorf("flow on port %d (healthy replica) lost its pin", port)
+		}
+	}
+	for port := uint16(41000); port < 41064; port++ {
+		if k, _ := tbl.lookup(vipTestVIP, tcp4(client.addr, vipTestVIP, port, 80, packet.TCPSyn)); k != r0.key {
+			t.Fatalf("new flow on port %d went to the silent replica", port)
+		}
+	}
+
+	// It answers again: new flows spread to it once more.
+	setAnswer(r1.addr, true)
+	waitFor("replica1 answers again", func() bool { return tbl.reachable(r1.key) })
+	seen := map[key.NodePublic]int{}
+	for port := uint16(42000); port < 42064; port++ {
+		k, _ := tbl.lookup(vipTestVIP, tcp4(client.addr, vipTestVIP, port, 80, packet.TCPSyn))
+		seen[k]++
+	}
+	if seen[r1.key] == 0 {
+		t.Errorf("after replica1 answers again: %v, want new flows on it", seen)
+	}
+}
+
+// A flow idle for longer than the old 15-minute limit keeps its pin, so its
+// next packet still goes to its replica rather than to the owner.
+func TestVIPFlowLongIdleFlowKeepsItsPin(t *testing.T) {
+	r0, r1, _, _, client := newVIPTestNodes()
+	r0.vips = []netip.Addr{vipTestVIP}
+	src := &vipTestSource{peers: []tailcfg.NodeView{r0.view(), r1.view(), client.view()}}
+	now := time.Now()
+	tbl := newVIPFlowTable(logger.Discard, func() time.Time { return now })
+	tbl.rebuild(src)
+	var port uint16
+	for port = 40000; ; port++ {
+		if k, _ := tbl.lookup(vipTestVIP, tcp4(client.addr, vipTestVIP, port, 80, packet.TCPSyn)); k == r1.key {
+			break
+		}
+	}
+	now = now.Add(2 * time.Hour)
+	tbl.sweep()
+	if k, _ := tbl.lookup(vipTestVIP, tcp4(client.addr, vipTestVIP, port, 80, packet.TCPAck)); k != r1.key {
+		t.Errorf("after 2h idle the flow went to %v, want its replica", k)
+	}
+	now = now.Add(vipFlowIdleTTL + time.Second)
+	tbl.sweep()
+	if _, ok := tbl.flows.Load(flowTupleFor(client.addr, port)); ok {
+		t.Error("a pin idle past vipFlowIdleTTL was kept")
 	}
 }
 
