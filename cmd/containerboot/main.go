@@ -126,6 +126,13 @@
 //     10s when no other replica holds any of the Services (all replicas
 //     shutting down at once, or a single replica): nothing serves them
 //     until this Pod's replacement comes up, so the drain only delays it.
+//   - TS_EGRESS_DRAIN_TIMEOUT: fork-only, only meaningful together with
+//     TS_EGRESS_PROXIES_CONFIG_PATH. At shutdown, once cluster traffic is no
+//     longer routed to this Pod, wait this long at most for the TCP
+//     connections it forwards to finish before resetting the rest. New
+//     connections already go to other replicas. Unset or 0 resets them at
+//     once, as before. The Pod's terminationGracePeriodSeconds must cover it
+//     plus the routing wait: set it only together with a longer grace.
 //   - TS_INGRESS_RESET_HOLD: fork-only, only meaningful together with
 //     TS_INGRESS_PROXIES_CONFIG_PATH. After the drain, answer every segment
 //     that tailnet clients still send on an established forwarded connection
@@ -1158,15 +1165,17 @@ runLoop:
 					log.Printf("configuring egress proxy using configuration file at %s", cfg.EgressProxiesCfgPath)
 					egressSvcsNotify = make(chan netmapState)
 					opts := egressProxyRunOpts{
-						cfgPath:      cfg.EgressProxiesCfgPath,
-						nfr:          nfr,
-						kc:           kc,
-						tsClient:     client,
-						stateSecret:  cfg.KubeSecret,
-						netmapChan:   egressSvcsNotify,
-						podIPv4:      cfg.PodIPv4,
-						podIPv6:      cfg.PodIPv6,
-						tailnetAddrs: addrs,
+						cfgPath:       cfg.EgressProxiesCfgPath,
+						nfr:           nfr,
+						kc:            kc,
+						tsClient:      client,
+						stateSecret:   cfg.KubeSecret,
+						netmapChan:    egressSvcsNotify,
+						podIPv4:       cfg.PodIPv4,
+						podIPv6:       cfg.PodIPv6,
+						tailnetAddrs:  addrs,
+						drainTimeout:  cfg.EgressDrainTimeout,
+						conntrackPath: filepath.Join(cfg.Root, "proc/net/nf_conntrack"),
 					}
 					go func() {
 						if err := ep.run(ctx, nmState, opts); err != nil {

@@ -94,6 +94,10 @@ type settings struct {
 	// shutdown holds the Pod after making the remaining forwarded
 	// connections reset. 0 disables the reset.
 	IngressResetHold time.Duration
+	// EgressDrainTimeout, if this is an egress ProxyGroup proxy, is how
+	// long shutdown waits for forwarded connections to finish once cluster
+	// traffic is no longer routed to this Pod. 0 disables the wait.
+	EgressDrainTimeout time.Duration
 	// CertShareMode is set for Kubernetes Pods running cert share mode.
 	// Possible values are empty (containerboot doesn't run any certs
 	// logic),  'ro' (for Pods that shold never attempt to issue/renew
@@ -151,6 +155,7 @@ func configFromEnv() (*settings, error) {
 		IngressDeferAdvertise:                 def.Bool(os.Getenv("TS_INGRESS_DEFER_ADVERTISE"), true),
 		IngressDrainTimeout:                   def.Duration(os.Getenv("TS_INGRESS_DRAIN_TIMEOUT"), 0),
 		IngressResetHold:                      def.Duration(os.Getenv("TS_INGRESS_RESET_HOLD"), 2*time.Second),
+		EgressDrainTimeout:                    def.Duration(os.Getenv("TS_EGRESS_DRAIN_TIMEOUT"), 0),
 		PodUID:                                os.Getenv("POD_UID"),
 		BootCtxTimeout:                        def.Duration(os.Getenv("TS_BOOT_TIMEOUT"), 60*time.Second),
 	}
