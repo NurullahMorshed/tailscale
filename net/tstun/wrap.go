@@ -1506,29 +1506,39 @@ func (t *Wrapper) resetTCPSegment(p *packet.Parsed, outbound bool) bool {
 	if p.IPProto != ipproto.TCP || p.TCPFlags&packet.TCPRst != 0 {
 		return false
 	}
-	seq, _, ok := p.TCPSeqAck()
+	seq, ack, ok := p.TCPSeqAck()
 	if !ok {
 		return false
 	}
-	var rst []byte
-	sameWay := true
+	// inject sends rst onwards (towards p's destination) or back (towards
+	// its sender), given which way p is travelling.
+	inject := func(rst []byte, onwards bool) {
+		if rst == nil {
+			return
+		}
+		if onwards == outbound {
+			// Not inline: the outbound filter runs inside Read, the only
+			// reader of the one-slot channel InjectOutbound sends on. Reset
+			// mode lasts seconds, so a goroutine per reset is cheap.
+			go t.InjectOutbound(rst)
+		} else {
+			t.InjectInboundCopy(rst)
+		}
+	}
 	if p.TCPFlags&packet.TCPSynAck == packet.TCPSyn {
 		// A new connection: refuse it to its sender.
-		rst = packet.GenerateTCP(p.Dst, p.Src, 0, seq+1, packet.TCPRst|packet.TCPAck)
-		sameWay = false
+		inject(packet.GenerateTCP(p.Dst, p.Src, 0, seq+1, packet.TCPRst|packet.TCPAck), false)
 	} else {
-		rst = packet.GenerateTCP(p.Src, p.Dst, seq, 0, packet.TCPRst)
-	}
-	if rst == nil {
-		return false
-	}
-	if sameWay == outbound {
-		// Not inline: the outbound filter runs inside Read, the only reader
-		// of the one-slot channel InjectOutbound sends on. Reset mode lasts
-		// seconds, so a goroutine per reset is cheap.
-		go t.InjectOutbound(rst)
-	} else {
-		t.InjectInboundCopy(rst)
+		// Reset both ends: the destination at the segment's sequence
+		// number, and the sender at the one it acknowledges, which is what
+		// it sends next. A sender left out keeps retransmitting into the
+		// dead flow for many minutes, which keeps the flow established in
+		// conntrack wherever it passes through (an ingress replica then
+		// never finishes draining).
+		inject(packet.GenerateTCP(p.Src, p.Dst, seq, 0, packet.TCPRst), true)
+		if p.TCPFlags&packet.TCPAck != 0 {
+			inject(packet.GenerateTCP(p.Dst, p.Src, ack, 0, packet.TCPRst), false)
+		}
 	}
 	metricTCPResetModeReset.Add(1)
 	return true

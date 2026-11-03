@@ -156,13 +156,14 @@ type vipCandidates struct {
 }
 
 // pick chooses the candidate for a new flow by hashing its tuple, among the
-// replicas this client has confirmed it can reach (see reachable); the owner
-// always counts. With no replica taking new flows (every one draining) it
-// falls back to the owner.
+// replicas this client has confirmed it can reach (see reachable). The
+// owner is held to that too: control fails a Service back to a replica as
+// soon as it returns, before this client can reach it. With no candidate reached yet it falls back to the owner, as
+// it does when no replica takes new flows (every one draining).
 func (t *vipFlowTable) pick(c *vipCandidates, tuple flowtrack.Tuple) key.NodePublic {
 	peers := make([]key.NodePublic, 0, len(c.peers))
 	for _, k := range c.peers {
-		if k == c.owner || t.reachable(k) {
+		if t.reachable(k) {
 			peers = append(peers, k)
 		}
 	}

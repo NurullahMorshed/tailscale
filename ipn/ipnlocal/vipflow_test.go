@@ -772,15 +772,27 @@ func TestVIPFlowSpreadsOnlyToReachedReplicas(t *testing.T) {
 		t.Fatalf("restarted replica1 reached: %v, want it taking flows", got)
 	}
 
-	// The owner is never held back, reached or not.
+	// The owner is held to reachability too: control fails the VIP over to
+	// a restarted replica this client has not reached, and new flows keep
+	// going to the replica it has reached.
 	setAnswer(r1.addr, false)
 	r1.disco = key.NewDisco().Public()
 	r0.vips, r1.vips = nil, []netip.Addr{vipTestVIP}
 	src.peers = []tailcfg.NodeView{r0.view(), r1.view(), client.view()}
 	tbl.rebuild(src)
-	if got := spreadTo(44000); got[r1.key] == 0 {
-		t.Fatalf("an owner not yet reached got no new flows: %v", got)
+	if got := spreadTo(44000); got[r1.key] != 0 || got[r0.key] != 64 {
+		t.Fatalf("owner not reached yet: %v, want every new flow on the reached replica0", got)
 	}
+	// With no candidate reached at all, the owner is the fallback.
+	setAnswer(r0.addr, false)
+	r0.disco = key.NewDisco().Public()
+	src.peers = []tailcfg.NodeView{r0.view(), r1.view(), client.view()}
+	tbl.rebuild(src)
+	if got := spreadTo(45000); got[r1.key] != 64 {
+		t.Fatalf("nothing reached: %v, want every new flow on the owner", got)
+	}
+	setAnswer(r0.addr, true)
+	waitReachable(r0.key)
 
 	// A replica that leaves the candidates (offline, and control has moved
 	// the VIP back) is no longer probed.
