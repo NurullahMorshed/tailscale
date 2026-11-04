@@ -108,6 +108,7 @@ func main() {
 		ingressTerminationGraceSecs *int64
 		ingressReadinessProbe       = defaultBool("PROXYGROUP_INGRESS_READINESS_PROBE", false)
 		egressTerminationGraceRaw   = defaultEnv("PROXYGROUP_EGRESS_TERMINATION_GRACE_SECONDS", "")
+		egressUpdateStrategyRaw     = defaultEnv("PROXYGROUP_EGRESS_UPDATE_STRATEGY", "")
 	)
 
 	var opts []kzap.Opts
@@ -133,6 +134,10 @@ func main() {
 	egressTerminationGraceSecs, err := parseGraceSeconds(egressTerminationGraceRaw)
 	if err != nil {
 		zlog.Fatalf("invalid PROXYGROUP_EGRESS_TERMINATION_GRACE_SECONDS: %v", err)
+	}
+	egressUpdateStrategy, err := parseIngressUpdateStrategy(egressUpdateStrategyRaw)
+	if err != nil {
+		zlog.Fatalf("invalid PROXYGROUP_EGRESS_UPDATE_STRATEGY: %v", err)
 	}
 
 	if tsNamespace == "" {
@@ -198,6 +203,7 @@ func main() {
 		ingressTerminationGracePeriodSeconds: ingressTerminationGraceSecs,
 		ingressReadinessProbe:                ingressReadinessProbe,
 		egressTerminationGracePeriodSeconds:  egressTerminationGraceSecs,
+		egressUpdateStrategy:                 egressUpdateStrategy,
 	})
 }
 
@@ -815,6 +821,7 @@ func runReconcilers(opts reconcilerOpts) {
 			ingressTerminationGracePeriodSeconds: opts.ingressTerminationGracePeriodSeconds,
 			ingressReadinessProbe:                opts.ingressReadinessProbe,
 			egressTerminationGracePeriodSeconds:  opts.egressTerminationGracePeriodSeconds,
+			egressUpdateStrategy:                 opts.egressUpdateStrategy,
 		})
 	if err != nil {
 		startlog.Fatalf("could not create ProxyGroup reconciler: %v", err)
@@ -900,6 +907,13 @@ type reconcilerOpts struct {
 	// the wait for cluster traffic to stop reaching the Pod. Set via the
 	// PROXYGROUP_EGRESS_TERMINATION_GRACE_SECONDS env var.
 	egressTerminationGracePeriodSeconds *int64
+	// egressUpdateStrategy, when OnDelete, holds egress ProxyGroup Pods on
+	// their current template until they are deleted. Meant as a temporary
+	// hold, e.g. across an operator upgrade whose template change would
+	// otherwise restart every egress Pod at once while traffic is moved to
+	// another group; a held group otherwise drifts from its spec. Set via
+	// the PROXYGROUP_EGRESS_UPDATE_STRATEGY env var.
+	egressUpdateStrategy appsv1.StatefulSetUpdateStrategyType
 	// ingressReadinessProbe adds a readiness probe on the proxy image's
 	// /readyz to ingress ProxyGroup Pods (our proxy fork serves it; a stock
 	// image does not, and its Pods would never become Ready). Set via the

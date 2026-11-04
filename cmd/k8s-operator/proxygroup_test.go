@@ -1614,6 +1614,50 @@ func TestProxyGroupIngressUpdateStrategy(t *testing.T) {
 	})
 }
 
+func TestProxyGroupEgressHold(t *testing.T) {
+	pc := &tsapi.ProxyClass{ObjectMeta: metav1.ObjectMeta{Name: "test", Generation: 1}}
+	fc := fake.NewClientBuilder().
+		WithScheme(tsapi.GlobalScheme).
+		WithObjects(pc).
+		WithStatusSubresource(pc, &tsapi.ProxyGroup{}).
+		Build()
+	mustUpdateStatus(t, fc, "", pc.Name, func(p *tsapi.ProxyClass) {
+		p.Status.Conditions = []metav1.Condition{{Type: string(tsapi.ProxyClassReady), Status: metav1.ConditionTrue, ObservedGeneration: 1}}
+	})
+	zl, _ := zap.NewDevelopment()
+	r := &ProxyGroupReconciler{
+		tsNamespace:          tsNamespace,
+		tsProxyImage:         testProxyImage,
+		k8sProxyImage:        testProxyImage,
+		Client:               fc,
+		log:                  zl.Sugar(),
+		clients:              tsclient.NewProvider(&fakeTSClient{}),
+		clock:                tstest.NewClock(tstest.ClockOpts{}),
+		reissuer:             tailscaled.NewReissuer(),
+		egressUpdateStrategy: appsv1.OnDeleteStatefulSetStrategyType,
+	}
+	sts := func(typ tsapi.ProxyGroupType, name string) *appsv1.StatefulSet {
+		t.Helper()
+		pg := &tsapi.ProxyGroup{
+			ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID(name + "-uid")},
+			Spec:       tsapi.ProxyGroupSpec{Type: typ, Replicas: new(int32(0))},
+		}
+		mustCreate(t, fc, pg)
+		expectReconciled(t, r, "", pg.Name)
+		ss := &appsv1.StatefulSet{}
+		if err := fc.Get(t.Context(), client.ObjectKey{Namespace: tsNamespace, Name: name}, ss); err != nil {
+			t.Fatalf("failed to get StatefulSet: %v", err)
+		}
+		return ss
+	}
+	if got := sts(tsapi.ProxyGroupTypeEgress, "hold-egress").Spec.UpdateStrategy.Type; got != appsv1.OnDeleteStatefulSetStrategyType {
+		t.Errorf("egress StatefulSet UpdateStrategy.Type = %q, want OnDelete", got)
+	}
+	if got := sts(tsapi.ProxyGroupTypeIngress, "hold-ingress").Spec.UpdateStrategy.Type; got != "" {
+		t.Errorf("ingress StatefulSet UpdateStrategy.Type = %q, want empty: the egress hold must not reach ingress", got)
+	}
+}
+
 func TestParseGraceSeconds(t *testing.T) {
 	for _, tc := range []struct {
 		in      string

@@ -126,6 +126,9 @@ type ProxyGroupReconciler struct {
 	// egress StatefulSets, so their proxies can drain (TS_EGRESS_DRAIN_TIMEOUT);
 	// nil leaves the default. Their RollingUpdate strategy is unchanged.
 	egressTerminationGracePeriodSeconds *int64
+	// egressUpdateStrategy, when OnDelete, holds egress Pods on their
+	// current template until deleted (see reconcilerOpts).
+	egressUpdateStrategy appsv1.StatefulSetUpdateStrategyType
 	// ingressReadinessProbe adds the /readyz readiness probe to ingress
 	// Pods; see applyIngressReadinessProbe.
 	ingressReadinessProbe bool
@@ -498,8 +501,19 @@ func (r *ProxyGroupReconciler) maybeProvision(ctx context.Context, tsClient tscl
 		}
 	}
 
-	if pg.Spec.Type == tsapi.ProxyGroupTypeEgress && r.egressTerminationGracePeriodSeconds != nil {
-		ss.Spec.Template.Spec.TerminationGracePeriodSeconds = new(*r.egressTerminationGracePeriodSeconds)
+	if pg.Spec.Type == tsapi.ProxyGroupTypeEgress {
+		if r.egressTerminationGracePeriodSeconds != nil {
+			ss.Spec.Template.Spec.TerminationGracePeriodSeconds = new(*r.egressTerminationGracePeriodSeconds)
+		}
+		if r.egressUpdateStrategy == appsv1.OnDeleteStatefulSetStrategyType {
+			// As for ingress: the strategy and a template change arriving
+			// in the same Update are applied together, so switching a live
+			// group to OnDelete in the release that changes its template
+			// restarts nothing.
+			ss.Spec.UpdateStrategy = appsv1.StatefulSetUpdateStrategy{
+				Type: appsv1.OnDeleteStatefulSetStrategyType,
+			}
+		}
 	}
 
 	if _, err := createOrUpdate(ctx, r.Client, r.tsNamespace, ss, func(s *appsv1.StatefulSet) {
