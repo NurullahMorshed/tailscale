@@ -7,6 +7,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -44,6 +45,9 @@ ipv6     10 tcp      6 431999 ESTABLISHED src=fd7a:115c:a1e0:0000:0000:0000:0000
 		t.Errorf("metric text:\n%s\nwant:\n%s", buf.String(), want)
 	}
 
+	// No text table and no netlink dump either: nothing to report.
+	defer func(f func() ([]ctEntry, error)) { conntrackDump = f }(conntrackDump)
+	conntrackDump = func() ([]ctEntry, error) { return nil, errors.New("netlink unavailable") }
 	buf.Reset()
 	forwardedConnectionsMetricWriter(filepath.Join(t.TempDir(), "missing"))(&buf)
 	if buf.Len() != 0 {
