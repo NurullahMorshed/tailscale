@@ -515,6 +515,12 @@ func run() error {
 		// ipnlocal/vipflow.go).
 		os.Setenv("TS_SERVICE_IP_STICKY", "1")
 	}
+	// tailscaled reads its config file once, at start. The config watcher starts
+	// later and compares against this copy (nil on error: reload).
+	var tailscaledCfgAtStart []byte
+	if cfg.TailscaledConfigFilePath != "" {
+		tailscaledCfgAtStart, _ = os.ReadFile(cfg.TailscaledConfigFilePath)
+	}
 	client, daemonProcess, err := startTailscaled(bootCtx, cfg)
 	if err != nil {
 		return fmt.Errorf("failed to bring up tailscale: %w", err)
@@ -846,7 +852,7 @@ authLoop:
 				}
 			}
 		}
-		go watchTailscaledConfigChanges(cfgWatchCtx, cfg.TailscaledConfigFilePath, client, cfgWatchErrChan, onReload)
+		go watchTailscaledConfigChanges(cfgWatchCtx, cfg.TailscaledConfigFilePath, client, cfgWatchErrChan, onReload, tailscaledCfgAtStart)
 	}
 
 	var (

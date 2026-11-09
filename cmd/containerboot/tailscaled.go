@@ -200,13 +200,16 @@ func tailscaleSet(ctx context.Context, cfg *settings) error {
 // watchTailscaledConfigChanges watches the tailscaled config file at path and
 // has tailscaled reload it when it changes. If onReload is non-nil, it is
 // called after every successful reload, with the context of the watch.
-func watchTailscaledConfigChanges(ctx context.Context, path string, lc *local.Client, errCh chan<- error, onReload func(context.Context)) {
+//
+// loaded is the file as tailscaled read it at start. An update made before the
+// watcher starts is reloaded on its first pass.
+func watchTailscaledConfigChanges(ctx context.Context, path string, lc *local.Client, errCh chan<- error, onReload func(context.Context), loaded []byte) {
 	var (
 		tickChan          <-chan time.Time
 		eventChan         <-chan fsnotify.Event
 		errChan           <-chan error
 		tailscaledCfgDir  = filepath.Dir(path)
-		prevTailscaledCfg []byte
+		prevTailscaledCfg = loaded
 	)
 	if w, err := fsnotify.NewWatcher(); err != nil {
 		// Creating a new fsnotify watcher would fail for example if inotify was not able to create a new file descriptor.
@@ -224,29 +227,27 @@ func watchTailscaledConfigChanges(ctx context.Context, path string, lc *local.Cl
 		eventChan = w.Events
 		errChan = w.Errors
 	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		errCh <- fmt.Errorf("error reading configfile: %w", err)
-		return
-	}
-	prevTailscaledCfg = b
 	// kubelet mounts Secrets to Pods using a series of symlinks, one of
 	// which is <mount-dir>/..data that Kubernetes recommends consumers to
 	// use if they need to monitor changes
 	// https://github.com/kubernetes/kubernetes/blob/v1.28.1/pkg/volume/util/atomic_writer.go#L39-L61
 	const kubeletMountedCfg = "..data"
 	toWatch := filepath.Join(tailscaledCfgDir, kubeletMountedCfg)
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case err := <-errChan:
-			errCh <- fmt.Errorf("watcher error: %w", err)
-			return
-		case <-tickChan:
-		case event := <-eventChan:
-			if event.Name != toWatch {
-				continue
+	// The first pass reads the file without waiting for an event; the watch is
+	// already in place, so no update falls between the two.
+	for first := true; ; first = false {
+		if !first {
+			select {
+			case <-ctx.Done():
+				return
+			case err := <-errChan:
+				errCh <- fmt.Errorf("watcher error: %w", err)
+				return
+			case <-tickChan:
+			case event := <-eventChan:
+				if event.Name != toWatch {
+					continue
+				}
 			}
 		}
 		b, err := os.ReadFile(path)
