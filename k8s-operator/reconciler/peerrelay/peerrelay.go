@@ -54,6 +54,8 @@ type (
 		logger             *zap.SugaredLogger
 		clock              tstime.Clock
 		reissuer           *tailscaled.Reissuer
+		readinessProbe     bool
+		minReadySeconds    int32
 
 		tracker *reconciler.ResourceTracker
 	}
@@ -81,6 +83,12 @@ type (
 		Logger *zap.SugaredLogger
 		// Clock is used to stamp condition transitions. Defaults to a real clock when unset.
 		Clock tstime.Clock
+		// ReadinessProbe (Inworld fork) adds a readiness probe on containerboot's /healthz to the relay pods,
+		// so a pod is Ready only once its device is on the tailnet. See applyRollPacing.
+		ReadinessProbe bool
+		// MinReadySeconds (Inworld fork), when positive, is the StatefulSet's minReadySeconds: how long a
+		// replaced pod must stay Ready before the rolling update moves to the next. See applyRollPacing.
+		MinReadySeconds int32
 	}
 )
 
@@ -129,6 +137,8 @@ func NewReconciler(options ReconcilerOptions) *Reconciler {
 		clock:              clock,
 		tracker:            reconciler.NewResourceTracker(gaugePeerRelayResources),
 		reissuer:           tailscaled.NewReissuer(),
+		readinessProbe:     options.ReadinessProbe,
+		minReadySeconds:    options.MinReadySeconds,
 	}
 }
 

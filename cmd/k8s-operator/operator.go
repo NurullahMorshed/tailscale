@@ -109,6 +109,8 @@ func main() {
 		ingressReadinessProbe       = defaultBool("PROXYGROUP_INGRESS_READINESS_PROBE", false)
 		egressTerminationGraceRaw   = defaultEnv("PROXYGROUP_EGRESS_TERMINATION_GRACE_SECONDS", "")
 		egressUpdateStrategyRaw     = defaultEnv("PROXYGROUP_EGRESS_UPDATE_STRATEGY", "")
+		peerRelayReadinessProbe     = defaultBool("PEERRELAY_READINESS_PROBE", false)
+		peerRelayMinReadySecsRaw    = defaultEnv("PEERRELAY_MIN_READY_SECONDS", "")
 	)
 
 	var opts []kzap.Opts
@@ -138,6 +140,10 @@ func main() {
 	egressUpdateStrategy, err := parseIngressUpdateStrategy(egressUpdateStrategyRaw)
 	if err != nil {
 		zlog.Fatalf("invalid PROXYGROUP_EGRESS_UPDATE_STRATEGY: %v", err)
+	}
+	peerRelayMinReadySecs, err := parseMinReadySeconds(peerRelayMinReadySecsRaw)
+	if err != nil {
+		zlog.Fatalf("invalid PEERRELAY_MIN_READY_SECONDS: %v", err)
 	}
 
 	if tsNamespace == "" {
@@ -204,7 +210,25 @@ func main() {
 		ingressReadinessProbe:                ingressReadinessProbe,
 		egressTerminationGracePeriodSeconds:  egressTerminationGraceSecs,
 		egressUpdateStrategy:                 egressUpdateStrategy,
+		peerRelayReadinessProbe:              peerRelayReadinessProbe,
+		peerRelayMinReadySeconds:             peerRelayMinReadySecs,
 	})
+}
+
+// parseMinReadySeconds parses a StatefulSet minReadySeconds in whole seconds;
+// "" leaves the Kubernetes default (0).
+func parseMinReadySeconds(raw string) (int32, error) {
+	if raw == "" {
+		return 0, nil
+	}
+	secs, err := strconv.ParseInt(raw, 10, 32)
+	if err != nil {
+		return 0, fmt.Errorf("%q: %w", raw, err)
+	}
+	if secs <= 0 {
+		return 0, fmt.Errorf("%q: must be greater than 0", raw)
+	}
+	return int32(secs), nil
 }
 
 // parseGraceSeconds parses a termination grace period in whole seconds; ""
@@ -443,6 +467,8 @@ func runReconcilers(opts reconcilerOpts) {
 		DefaultTags:        strings.Split(opts.proxyTags, ","),
 		Clients:            clients,
 		Logger:             opts.log,
+		ReadinessProbe:     opts.peerRelayReadinessProbe,
+		MinReadySeconds:    opts.peerRelayMinReadySeconds,
 	}
 
 	if err = peerrelay.NewReconciler(peerRelayOptions).Register(mgr); err != nil {
@@ -919,6 +945,15 @@ type reconcilerOpts struct {
 	// image does not, and its Pods would never become Ready). Set via the
 	// PROXYGROUP_INGRESS_READINESS_PROBE env var.
 	ingressReadinessProbe bool
+	// peerRelayReadinessProbe adds a readiness probe on containerboot's
+	// /healthz to PeerRelay Pods, and peerRelayMinReadySeconds, when
+	// positive, is their StatefulSet's minReadySeconds. Together they make a
+	// template change replace one relay replica at a time, each only after
+	// the one before it is back on the tailnet and peers have had time to
+	// find it. Set via the PEERRELAY_READINESS_PROBE and
+	// PEERRELAY_MIN_READY_SECONDS env vars.
+	peerRelayReadinessProbe  bool
+	peerRelayMinReadySeconds int32
 }
 
 func isManagedResource(o client.Object) bool {

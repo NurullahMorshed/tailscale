@@ -84,6 +84,8 @@ func (r *Reconciler) peerRelayStatefulSet(pr *tsapi.PeerRelay, replicas int32, p
 		},
 	})
 
+	r.applyRollPacing(ss, pc)
+
 	return tailscaled.ApplyProxyClass(ss, pc, managedLabelKeys, nil)
 }
 

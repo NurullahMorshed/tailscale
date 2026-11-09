@@ -59,6 +59,31 @@ func TestParseIngressUpdateStrategy(t *testing.T) {
 	}
 }
 
+func TestParseMinReadySeconds(t *testing.T) {
+	for _, tt := range []struct {
+		in      string
+		want    int32
+		wantErr bool
+	}{
+		{in: "", want: 0},
+		{in: "120", want: 120},
+		{in: "0", wantErr: true},
+		{in: "-5", wantErr: true},
+		{in: "2m", wantErr: true},
+		{in: "4294967296", wantErr: true},
+	} {
+		t.Run(fmt.Sprintf("%q", tt.in), func(t *testing.T) {
+			got, err := parseMinReadySeconds(tt.in)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("parseMinReadySeconds(%q) error = %v, wantErr %v", tt.in, err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Errorf("parseMinReadySeconds(%q) = %d, want %d", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestLoadBalancerClass(t *testing.T) {
 	fc := fake.NewFakeClient()
 	ft := &fakeTSClient{}
