@@ -35,7 +35,12 @@ func TestMetricsExtrasCountBytesPerPeer(t *testing.T) {
 	mux.HandleFunc("GET /localapi/v0/status", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(&ipnstate.Status{Peer: map[key.NodePublic]*ipnstate.PeerStatus{
-			peer: {DNSName: "ingress-0.tail1234.ts.net.", Tags: &tags, Relay: "sfo", TxBytes: sent},
+			peer: {
+				DNSName:   "ingress-0.tail1234.ts.net.",
+				Tags:      &tags,
+				Relay:     "sfo",
+				PathBytes: map[string]ipnstate.PathBytes{"derp": {Tx: sent}},
+			},
 		}})
 	})
 	srv := &http.Server{Handler: mux}
@@ -51,7 +56,9 @@ func TestMetricsExtrasCountBytesPerPeer(t *testing.T) {
 	sent = 350
 	buf.Reset()
 	extras[0](&buf)
-	want := `tailscale_peer_outbound_bytes_total{peer="ingress-0",path="derp",via="sfo"} 250` + "\n"
+	// The peer moved bytes between the two scrapes, so its series is there.
+	// It starts at zero and carries them a minute later (util/peermetric).
+	want := `tailscale_peer_outbound_bytes_total{peer="ingress-0",path="derp",via="sfo"} 0` + "\n"
 	if !strings.Contains(buf.String(), want) {
 		t.Errorf("metric text lacks %q:\n%s", want, buf.String())
 	}

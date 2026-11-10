@@ -1407,6 +1407,24 @@ func testTwoDevicePing(t *testing.T, d *devices) {
 		assertConnStatDeltasMatchMetricDeltas(t, m2, physBefore2, metricBefore2)
 		assertGlobalMetricsMatchPerConn(t, m1, m2)
 	})
+	t.Run("peer-path-bytes", func(t *testing.T) {
+		setT(t)
+		defer setT(outerT)
+		// The pings go direct by now, so also hand each side a packet for
+		// the other over DERP. WireGuard drops it on arrival.
+		notWireGuard := make([]byte, 100)
+		traffic := func() {
+			ping1(t)
+			ping2(t)
+			for _, send := range []struct{ from, to *magicStack }{{m1, m2}, {m2, m1}} {
+				if _, err := send.from.conn.SendDERPPacketTo(send.to.Public(), 1, notWireGuard); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		assertPeerPathBytesFollowMetrics(t, m1, traffic)
+		assertPeerPathBytesFollowMetrics(t, m2, traffic)
+	})
 }
 
 // countSnapshot holds a point-in-time snapshot of packet/byte statistics,

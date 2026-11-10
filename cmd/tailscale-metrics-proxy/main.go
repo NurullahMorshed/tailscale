@@ -10,6 +10,9 @@
 // It is what containerboot does for a proxy Pod's /metrics, for a tailscaled
 // that containerboot does not run, such as the one on a Kubernetes node.
 //
+// The per-peer counters come from this fork's tailscaled, which counts them.
+// Beside a stock tailscaled the page holds tailscaled's own metrics alone.
+//
 // It reads tailscaled over its LocalAPI socket. tailscaled lets every local
 // user read and only root or the operator change anything, so run it as an
 // unprivileged user.

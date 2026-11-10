@@ -63,6 +63,7 @@ type endpoint struct {
 	lastRecvUDPAny        mono.Time // last time there were incoming UDP packets from this peer of any kind
 	numStopAndResetAtomic int64
 	debugUpdates          *ringlog.RingLog[EndpointChange]
+	pathRxBytes           pathByteCounters
 
 	// These fields are initialized once and never modified.
 	c            *Conn
@@ -78,6 +79,8 @@ type endpoint struct {
 	// must not store directly into this field. Instead, use
 	// [updateDiscoKey] and [updateTSMPDiscoKey].
 	disco atomic.Pointer[endpointDisco]
+
+	pathTxBytes pathByteCounters
 
 	// mu protects all following fields.
 	mu syncs.Mutex // Lock ordering: Conn.mu, then endpoint.mu
@@ -1175,6 +1178,7 @@ func (de *endpoint) send(buffs [][]byte, offset int) error {
 				de.c.metrics.outboundBytesIPv6Total.Add(int64(txBytes))
 			}
 		}
+		de.pathTxBytes[udpPathKind(udpAddr)].Add(int64(txBytes))
 
 		// TODO(raggi): needs updating for accuracy, as in error conditions we may have partial sends.
 		if update := de.c.connCounter.Load(); err == nil && update != nil {
@@ -2234,6 +2238,7 @@ func (de *endpoint) populatePeerStatus(ps *ipnstate.PeerStatus) {
 	defer de.mu.Unlock()
 
 	ps.Relay = de.c.derpRegionCodeOfIDLocked(tailcfg.DERPRegionID(de.derpAddr.Port()))
+	ps.PathBytes = pathBytesStatus(&de.pathRxBytes, &de.pathTxBytes)
 
 	if de.lastSendExt.IsZero() {
 		return

@@ -23,7 +23,7 @@ import (
 )
 
 // fakeTailscaled serves the two LocalAPI calls the proxy makes. The one peer
-// it reports is on a peer relay and has received *rx bytes.
+// it reports is on a peer relay and has received *rx bytes through it.
 func fakeTailscaled(t *testing.T, rx *atomic.Int64) *local.Client {
 	t.Helper()
 	lal := memnet.Listen("local-tailscaled.sock:80")
@@ -40,7 +40,7 @@ func fakeTailscaled(t *testing.T, rx *atomic.Int64) *local.Client {
 				DNSName:   "ingress-0.tail1234.ts.net.",
 				Tags:      &tags,
 				PeerRelay: "34.1.2.3:41641:vni:7",
-				RxBytes:   rx.Load(),
+				PathBytes: map[string]ipnstate.PathBytes{"peer_relay_ipv4": {Rx: rx.Load()}},
 			},
 		}})
 	})
@@ -87,7 +87,9 @@ func TestMetricsPageIsTailscaledsPlusThePeerCounters(t *testing.T) {
 	if !strings.HasPrefix(body, "tailscaled_health_messages 0\n") {
 		t.Errorf("page does not start with tailscaled's own metrics:\n%s", body)
 	}
-	want := `tailscale_peer_inbound_bytes_total{peer="ingress-0",path="peer_relay_ipv4",via="34.1.2.3:41641"} 300` + "\n"
+	// The peer moved bytes between the two scrapes, so its series is there.
+	// It starts at zero and carries them a minute later (util/peermetric).
+	want := `tailscale_peer_inbound_bytes_total{peer="ingress-0",path="peer_relay_ipv4",via="34.1.2.3:41641"} 0` + "\n"
 	if !strings.Contains(body, want) {
 		t.Errorf("page lacks %q:\n%s", want, body)
 	}

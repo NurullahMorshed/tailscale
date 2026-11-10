@@ -8,8 +8,34 @@ import (
 	"testing"
 
 	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/types/key"
 	"tailscale.com/types/views"
 )
+
+// A peer's status is assembled from several AddPeer calls (the netmap, the
+// engine, magicsock). The per-path bytes come from one of them and must
+// survive the others, whichever comes first.
+func TestAddPeerKeepsPathBytes(t *testing.T) {
+	peer := key.NewNode().Public()
+	want := ipnstate.PathBytes{Rx: 10, Tx: 20}
+	withBytes := func() *ipnstate.PeerStatus {
+		return &ipnstate.PeerStatus{PathBytes: map[string]ipnstate.PathBytes{"peer_relay_ipv4": want}}
+	}
+	withName := func() *ipnstate.PeerStatus { return &ipnstate.PeerStatus{HostName: "ingress-0"} }
+	for _, order := range [][]*ipnstate.PeerStatus{
+		{withBytes(), withName()},
+		{withName(), withBytes()},
+	} {
+		var sb ipnstate.StatusBuilder
+		for _, ps := range order {
+			sb.AddPeer(peer, ps)
+		}
+		got := sb.Status().Peer[peer]
+		if got.HostName != "ingress-0" || got.PathBytes["peer_relay_ipv4"] != want {
+			t.Errorf("merged status has HostName %q, PathBytes %v", got.HostName, got.PathBytes)
+		}
+	}
+}
 
 func TestPeerStatusIsRouter(t *testing.T) {
 	for _, tc := range []struct {

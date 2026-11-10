@@ -703,6 +703,7 @@ func (c *Conn) runDerpWriter(ctx context.Context, dc *derphttp.Client, ch <-chan
 			} else if !wr.isDisco {
 				c.metrics.outboundPacketsDERPTotal.Add(1)
 				c.metrics.outboundBytesDERPTotal.Add(int64(len(wr.b)))
+				c.countDERPSent(wr.pubKey, len(wr.b))
 			}
 		}
 	}
@@ -773,6 +774,7 @@ func (c *Conn) processDERPReadResult(dm derpReadResult, b []byte) (n int, ep *en
 
 	c.metrics.inboundPacketsDERPTotal.Add(1)
 	c.metrics.inboundBytesDERPTotal.Add(int64(n))
+	ep.pathRxBytes[pathKindDERP].Add(int64(n))
 	return n, ep
 }
 

@@ -343,6 +343,20 @@ type PeerStatus struct {
 	KeyExpiry *time.Time `json:",omitempty"`
 
 	Location *tailcfg.Location `json:",omitempty"`
+
+	// PathBytes is the bytes exchanged with the peer over each kind of path
+	// (Inworld fork), keyed by the path label of tailscaled's own
+	// tailscaled_{in,out}bound_bytes_total metrics. A path that carried
+	// nothing is absent. magicsock counts them where it counts those
+	// metrics, so they measure what the metrics do, not what RxBytes and
+	// TxBytes do.
+	PathBytes map[string]PathBytes `json:",omitempty"`
+}
+
+// PathBytes is the bytes received from and sent to a peer over one kind of
+// path.
+type PathBytes struct {
+	Rx, Tx int64
 }
 
 type TaildropTargetStatus int
@@ -526,6 +540,9 @@ func (sb *StatusBuilder) AddPeer(peer key.NodePublic, st *PeerStatus) {
 	}
 	if v := st.TxBytes; v != 0 {
 		e.TxBytes = v
+	}
+	if v := st.PathBytes; v != nil {
+		e.PathBytes = v
 	}
 	if v := st.LastHandshake; !v.IsZero() {
 		e.LastHandshake = v
