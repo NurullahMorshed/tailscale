@@ -287,6 +287,14 @@ func (r *HAServiceReconciler) maybeProvision(ctx context.Context, hostname strin
 		tags = strings.Split(tstr, ",")
 	}
 
+	wantIPv4, err := requestedTailnetIPv4(svc)
+	if err != nil {
+		logger.Warn(err.Error())
+		r.recorder.Event(svc, corev1.EventTypeWarning, reasonTailnetIPv4Invalid, err.Error())
+		tsoperator.SetServiceCondition(svc, tsapi.IngressSvcValid, metav1.ConditionFalse, reasonIngressSvcInvalid, err.Error(), r.clock, logger)
+		return false, nil
+	}
+
 	tsSvc := tailscale.VIPService{
 		Name:        serviceName.String(),
 		Tags:        tags,
@@ -296,6 +304,8 @@ func (r *HAServiceReconciler) maybeProvision(ctx context.Context, hostname strin
 	}
 	if existingTSSvc != nil {
 		tsSvc.Addrs = existingTSSvc.Addrs
+	} else if wantIPv4.IsValid() {
+		tsSvc.Addrs = []string{wantIPv4.String()}
 	}
 
 	// TODO(irbekrm): right now if two Service resources attempt to apply different Tailscale Service configs (different
@@ -330,6 +340,12 @@ func (r *HAServiceReconciler) maybeProvision(ctx context.Context, hostname strin
 			// TODO(irbekrm): this should be a retry
 			return false, fmt.Errorf("unexpected: Tailscale Service addresses not populated")
 		}
+	}
+
+	if got, mismatch := tailnetIPv4Mismatch(wantIPv4, existingTSSvc.Addrs); mismatch {
+		msg := fmt.Sprintf("Tailscale Service %s has IPv4 %q, but annotation %s asks for %q; the address is not changed on a live Tailscale Service", tsSvc.Name, got, AnnotationTailnetIPv4, wantIPv4)
+		logger.Warn(msg)
+		r.recorder.Event(svc, corev1.EventTypeWarning, reasonTailnetIPv4Mismatch, msg)
 	}
 
 	var tsSvcIPv4 netip.Addr
