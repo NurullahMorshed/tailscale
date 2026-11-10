@@ -67,7 +67,7 @@ func TestParseMinReadySeconds(t *testing.T) {
 	}{
 		{in: "", want: 0},
 		{in: "120", want: 120},
-		{in: "0", wantErr: true},
+		{in: "0", want: 0},
 		{in: "-5", wantErr: true},
 		{in: "2m", wantErr: true},
 		{in: "4294967296", wantErr: true},

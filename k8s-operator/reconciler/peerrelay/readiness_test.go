@@ -38,6 +38,32 @@ func TestReconciler_RollPacing(t *testing.T) {
 		},
 	}
 
+	healthCheckOffClass := &tsapi.ProxyClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "health-check-off"},
+		Spec: tsapi.ProxyClassSpec{
+			StatefulSet: &tsapi.StatefulSet{
+				Pod: &tsapi.Pod{
+					TailscaleContainer: &tsapi.Container{
+						Env: []tsapi.Env{{Name: "TS_ENABLE_HEALTH_CHECK", Value: "false"}},
+					},
+				},
+			},
+		},
+	}
+
+	unrelatedEnvClass := &tsapi.ProxyClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "unrelated-env"},
+		Spec: tsapi.ProxyClassSpec{
+			StatefulSet: &tsapi.StatefulSet{
+				Pod: &tsapi.Pod{
+					TailscaleContainer: &tsapi.Container{
+						Env: []tsapi.Env{{Name: "TS_ENABLE_METRICS", Value: "true"}},
+					},
+				},
+			},
+		},
+	}
+
 	tests := []struct {
 		name            string
 		readinessProbe  bool
@@ -73,6 +99,18 @@ func TestReconciler_RollPacing(t *testing.T) {
 			minReadySeconds: 120,
 			proxyClass:      localAddrPortClass,
 			wantMinReady:    120,
+		},
+		{
+			// containerboot then serves no /healthz at all.
+			name:           "no_probe_when_the_proxyclass_sets_the_health_check_switch",
+			readinessProbe: true,
+			proxyClass:     healthCheckOffClass,
+		},
+		{
+			name:           "probe_kept_when_the_proxyclass_sets_other_env",
+			readinessProbe: true,
+			proxyClass:     unrelatedEnvClass,
+			wantProbe:      true,
 		},
 	}
 
@@ -140,6 +178,12 @@ func TestReconciler_RollPacing(t *testing.T) {
 			}
 			if got := probe.HTTPGet.Port.IntValue(); got != tailscaled.HealthCheckPort {
 				t.Errorf("probe port = %d, want %d", got, tailscaled.HealthCheckPort)
+			}
+
+			// Readiness also decides whether the replica's LoadBalancer Service forwards to it, so the
+			// probe has to outlast a short stall of the health endpoint on a relay that still forwards.
+			if got := probe.PeriodSeconds * probe.FailureThreshold; got < 30 {
+				t.Errorf("probe takes a running Pod out after %ds of failures, want at least 30s", got)
 			}
 		})
 	}

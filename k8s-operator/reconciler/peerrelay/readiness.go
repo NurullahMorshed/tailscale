@@ -14,8 +14,12 @@ import (
 	"tailscale.com/k8s-operator/reconciler/tailscaled"
 )
 
-// envLocalAddrPort is the containerboot env var that moves the address /healthz is served on.
-const envLocalAddrPort = "TS_LOCAL_ADDR_PORT"
+// The containerboot env vars that decide whether and where /healthz is served. A ProxyClass that sets either
+// has taken the endpoint over, and the probe below can no longer count on it.
+const (
+	envLocalAddrPort     = "TS_LOCAL_ADDR_PORT"
+	envEnableHealthCheck = "TS_ENABLE_HEALTH_CHECK"
+)
 
 // applyRollPacing (Inworld fork) paces the rolling update of a PeerRelay StatefulSet, which upstream leaves
 // unpaced: with no readiness probe a replaced Pod is Ready as soon as its container starts, so a template
@@ -35,11 +39,14 @@ func (r *Reconciler) applyRollPacing(ss *appsv1.StatefulSet, pc *tsapi.ProxyClas
 		return
 	}
 
-	if movesLocalAddrPort(pc) {
-		r.logger.Warnf("ProxyClass %s sets %s; not adding the peer relay readiness probe, which expects /healthz on port %d", pc.Name, envLocalAddrPort, tailscaled.HealthCheckPort)
+	if env := healthEndpointOverride(pc); env != "" {
+		r.logger.Warnf("ProxyClass %s sets %s; not adding the peer relay readiness probe, which expects /healthz on port %d", pc.Name, env, tailscaled.HealthCheckPort)
 		return
 	}
 
+	// A Pod's readiness also decides whether its replica's LoadBalancer Service forwards to it. The failure
+	// window is therefore long: a short stall of containerboot's HTTP server must not take a relay that is
+	// still forwarding out of its Service.
 	ss.Spec.Template.Spec.Containers[0].ReadinessProbe = &corev1.Probe{
 		ProbeHandler: corev1.ProbeHandler{
 			HTTPGet: &corev1.HTTPGetAction{
@@ -47,25 +54,25 @@ func (r *Reconciler) applyRollPacing(ss *appsv1.StatefulSet, pc *tsapi.ProxyClas
 				Port: intstr.FromInt32(tailscaled.HealthCheckPort),
 			},
 		},
-		PeriodSeconds:    2,
-		TimeoutSeconds:   2,
+		PeriodSeconds:    5,
+		TimeoutSeconds:   3,
 		SuccessThreshold: 1,
-		FailureThreshold: 3,
+		FailureThreshold: 6,
 	}
 }
 
-// movesLocalAddrPort reports whether pc points containerboot's local address, and so /healthz, away from the
-// port the StatefulSet declares.
-func movesLocalAddrPort(pc *tsapi.ProxyClass) bool {
+// healthEndpointOverride returns the name of the env var with which pc moves /healthz away from the port the
+// StatefulSet declares or switches it, or "" if pc leaves the endpoint alone.
+func healthEndpointOverride(pc *tsapi.ProxyClass) string {
 	if pc == nil || pc.Spec.StatefulSet == nil || pc.Spec.StatefulSet.Pod == nil || pc.Spec.StatefulSet.Pod.TailscaleContainer == nil {
-		return false
+		return ""
 	}
 
 	for _, e := range pc.Spec.StatefulSet.Pod.TailscaleContainer.Env {
-		if string(e.Name) == envLocalAddrPort {
-			return true
+		if name := string(e.Name); name == envLocalAddrPort || name == envEnableHealthCheck {
+			return name
 		}
 	}
 
-	return false
+	return ""
 }

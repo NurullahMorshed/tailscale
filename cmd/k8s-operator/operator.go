@@ -216,7 +216,7 @@ func main() {
 }
 
 // parseMinReadySeconds parses a StatefulSet minReadySeconds in whole seconds;
-// "" leaves the Kubernetes default (0).
+// "" and "0" both leave the Kubernetes default (0, no wait).
 func parseMinReadySeconds(raw string) (int32, error) {
 	if raw == "" {
 		return 0, nil
@@ -225,8 +225,8 @@ func parseMinReadySeconds(raw string) (int32, error) {
 	if err != nil {
 		return 0, fmt.Errorf("%q: %w", raw, err)
 	}
-	if secs <= 0 {
-		return 0, fmt.Errorf("%q: must be greater than 0", raw)
+	if secs < 0 {
+		return 0, fmt.Errorf("%q: must not be negative", raw)
 	}
 	return int32(secs), nil
 }
