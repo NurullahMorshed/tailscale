@@ -1775,6 +1775,20 @@ func (lc *localAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Write([]byte("fake metrics"))
 		return
+	case "/localapi/v0/status":
+		// Read on every /metrics scrape, for the per-peer byte counters.
+		if r.Method != "GET" {
+			panic(fmt.Sprintf("unsupported method %q", r.Method))
+		}
+		lc.Lock()
+		defer lc.Unlock()
+		st := lc.status
+		if st == nil {
+			st = new(ipnstate.Status)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(st)
+		return
 	case "/localapi/v0/prefs":
 		switch r.Method {
 		case "GET":

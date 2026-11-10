@@ -42,6 +42,11 @@ func proxy(w http.ResponseWriter, r *http.Request, url string, do func(*http.Req
 	defer resp.Body.Close()
 
 	for key, val := range resp.Header {
+		if key == "Content-Length" {
+			// handleMetrics appends to the body, and a length passed on
+			// would cut the page off where the upstream's ended.
+			continue
+		}
 		for _, v := range val {
 			w.Header().Add(key, v)
 		}

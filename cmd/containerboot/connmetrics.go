@@ -9,7 +9,23 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"path/filepath"
+
+	"tailscale.com/client/local"
+	"tailscale.com/util/peermetric"
 )
+
+// metricsExtras returns what this Pod appends to tailscaled's own metrics on
+// /metrics (Inworld fork): the bytes it exchanges with each peer by path, and,
+// for a proxy that forwards connections, how many it forwards.
+func metricsExtras(cfg *settings, client *local.Client) []func(io.Writer) {
+	var extra []func(io.Writer)
+	if cfg.IngressProxiesCfgPath != "" || cfg.EgressProxiesCfgPath != "" {
+		extra = append(extra, forwardedConnectionsMetricWriter(filepath.Join(cfg.Root, "proc/net/nf_conntrack")))
+	}
+	peers := new(peermetric.Collector)
+	return append(extra, peers.Writer(client.Status, log.Printf))
+}
 
 // forwardedConnectionsMetric is the number of established TCP connections an
 // ingress or egress proxy Pod forwards. HorizontalPodAutoscalers scale proxy

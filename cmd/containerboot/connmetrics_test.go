@@ -7,11 +7,60 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"tailscale.com/client/local"
+	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/net/memnet"
+	"tailscale.com/types/key"
+	"tailscale.com/types/views"
 )
+
+// Every proxy with metrics on appends the per-peer byte counters, whatever it
+// forwards; only ingress and egress proxies also count forwarded connections.
+func TestMetricsExtrasCountBytesPerPeer(t *testing.T) {
+	lal := memnet.Listen("local-tailscaled.sock:80")
+	defer lal.Close()
+	peer := key.NewNode().Public()
+	tags := views.SliceOf([]string{"tag:k8s"})
+	sent := int64(100)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /localapi/v0/status", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(&ipnstate.Status{Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+			peer: {DNSName: "ingress-0.tail1234.ts.net.", Tags: &tags, Relay: "sfo", TxBytes: sent},
+		}})
+	})
+	srv := &http.Server{Handler: mux}
+	go srv.Serve(lal)
+	defer srv.Shutdown(context.Background())
+
+	extras := metricsExtras(&settings{}, &local.Client{Dial: lal.Dial})
+	if len(extras) != 1 {
+		t.Fatalf("a proxy that forwards nothing has %d extras, want 1", len(extras))
+	}
+	var buf bytes.Buffer
+	extras[0](&buf)
+	sent = 350
+	buf.Reset()
+	extras[0](&buf)
+	want := `tailscale_peer_outbound_bytes_total{peer="ingress-0",path="derp",via="sfo"} 250` + "\n"
+	if !strings.Contains(buf.String(), want) {
+		t.Errorf("metric text lacks %q:\n%s", want, buf.String())
+	}
+
+	ingress := metricsExtras(&settings{IngressProxiesCfgPath: "/etc/proxies"}, &local.Client{Dial: lal.Dial})
+	if len(ingress) != 2 {
+		t.Errorf("an ingress proxy has %d extras, want 2", len(ingress))
+	}
+}
 
 func TestCountDNATedConnections(t *testing.T) {
 	table := `ipv4     2 tcp      6 431999 ESTABLISHED src=100.64.0.9 dst=100.100.0.1 sport=40000 dport=80 src=10.233.25.109 dst=100.64.0.9 sport=80 dport=40000 [ASSURED] mark=0 zone=0 use=2
