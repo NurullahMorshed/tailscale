@@ -42,6 +42,9 @@ func init() {
 	Register("debug-derp-region", (*Handler).serveDebugDERPRegion)
 	Register("debug-dial-types", (*Handler).serveDebugDialTypes)
 	Register("debug-log", (*Handler).serveDebugLog)
+	Register("debug-vip-flows", (*Handler).serveDebugVIPFlows)
+	Register("vip-draining", (*Handler).serveVIPDraining)
+	Register("tcp-reset-mode", (*Handler).serveTCPResetMode)
 	Register("debug-packet-filter-matches", (*Handler).serveDebugPacketFilterMatches)
 	Register("debug-packet-filter-rules", (*Handler).serveDebugPacketFilterRules)
 	Register("debug-peer-endpoint-changes", (*Handler).serveDebugPeerEndpointChanges)
@@ -515,6 +518,68 @@ func (h *Handler) serveDebugBusQueues(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(result)
+}
+
+// serveDebugVIPFlows reports the VIP flow pin table (TS_VIP_FLOW_PIN):
+// the VIPs it knows, their owner and candidate replicas, and the pins per
+// peer. See ipnlocal/vipflow.go.
+func (h *Handler) serveDebugVIPFlows(w http.ResponseWriter, r *http.Request) {
+	if !h.PermitRead {
+		http.Error(w, "debug-vip-flows access denied", http.StatusForbidden)
+		return
+	}
+	if r.Method != httpm.GET {
+		http.Error(w, "only GET allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(h.b.VIPFlowDebugState())
+}
+
+// serveVIPDraining marks this node as a draining Tailscale Service host
+// (?draining=true) or clears it (?draining=false): clients running VIP flow
+// pinning stop sending it new flows. See ipnlocal/vipflow.go.
+func (h *Handler) serveVIPDraining(w http.ResponseWriter, r *http.Request) {
+	if !h.PermitWrite {
+		http.Error(w, "vip-draining access denied", http.StatusForbidden)
+		return
+	}
+	if r.Method != httpm.POST {
+		http.Error(w, "only POST allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	draining, err := strconv.ParseBool(r.FormValue("draining"))
+	if err != nil {
+		http.Error(w, "draining must be true or false", http.StatusBadRequest)
+		return
+	}
+	h.b.SetVIPDraining(draining)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// serveTCPResetMode turns the tun device's TCP reset mode on (?enabled=true)
+// or off: while on, every forwarded TCP segment is replaced by a RST to its
+// destination. A proxy turns it on as it shuts down. See
+// tstun.Wrapper.SetTCPResetMode.
+func (h *Handler) serveTCPResetMode(w http.ResponseWriter, r *http.Request) {
+	if !h.PermitWrite {
+		http.Error(w, "tcp-reset-mode access denied", http.StatusForbidden)
+		return
+	}
+	if r.Method != httpm.POST {
+		http.Error(w, "only POST allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	on, err := strconv.ParseBool(r.FormValue("enabled"))
+	if err != nil {
+		http.Error(w, "enabled must be true or false", http.StatusBadRequest)
+		return
+	}
+	if err := h.b.SetTCPResetMode(on); err != nil {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (h *Handler) serveDebugLog(w http.ResponseWriter, r *http.Request) {

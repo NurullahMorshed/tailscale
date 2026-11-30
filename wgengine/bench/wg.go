@@ -86,10 +86,10 @@ func setupWGTest(b *testing.B, logf logger.Logf, traf *TrafficGen, a1, a2 netip.
 	// outbound peer lookups and per-peer config sources; without them,
 	// outbound packets can't lazily create their WireGuard peer.
 	k1pub, k2pub := k1.Public(), k2.Public()
-	e1.SetPeerByIPPacketFunc(func(dst netip.Addr) (_ key.NodePublic, ok bool) {
+	e1.SetPeerByIPPacketFunc(func(_, dst netip.Addr, _ []byte) (_ key.NodePublic, ok bool) {
 		return k2pub, a2.Contains(dst)
 	})
-	e2.SetPeerByIPPacketFunc(func(dst netip.Addr) (_ key.NodePublic, ok bool) {
+	e2.SetPeerByIPPacketFunc(func(_, dst netip.Addr, _ []byte) (_ key.NodePublic, ok bool) {
 		return k1pub, a1.Contains(dst)
 	})
 	e1.SetPeerConfigFunc(func(pubk key.NodePublic) (_ wgcfg.PeerConfig, ok bool) {

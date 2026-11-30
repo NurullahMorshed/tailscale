@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net/netip"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -1373,5 +1374,76 @@ func TestStackGSOToTunGSO(t *testing.T) {
 				t.Errorf("mismatch (-want +got):\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestTCPResetMode(t *testing.T) {
+	bus := eventbustest.NewBus(t)
+	chtun, tun := newChannelTUN(t.Logf, bus, false)
+	defer tun.Close()
+	tun.SetTCPResetMode(true)
+
+	client := netip.MustParseAddrPort("100.64.0.9:40000")
+	vip := netip.MustParseAddrPort("100.100.0.1:80")
+	parse := func(b []byte) *packet.Parsed {
+		p := new(packet.Parsed)
+		p.Decode(b)
+		return p
+	}
+	slab, packets := getSinglePacketReadArgs()
+	readOutbound := func() *packet.Parsed {
+		t.Helper()
+		if n, err := tun.Read(slab, packets); err != nil || n != 1 {
+			t.Fatalf("Read: %d packets, %v", n, err)
+		}
+		return parse(slices.Clone(slab[packets[0].Offset : packets[0].Offset+packets[0].Size]))
+	}
+	check := func(what string, got *packet.Parsed, src, dst netip.AddrPort, flags packet.TCPFlag, seq uint32) {
+		t.Helper()
+		s, _, _ := got.TCPSeqAck()
+		if got.Src != src || got.Dst != dst || got.TCPFlags != flags || s != seq {
+			t.Errorf("%s: %v -> %v flags %v seq %d, want %v -> %v flags %v seq %d", what, got.Src, got.Dst, got.TCPFlags, s, src, dst, flags, seq)
+		}
+	}
+	// replace runs resetTCPSegment off the test goroutine: the channel TUN's
+	// write blocks until the test reads it, an OS tun does not.
+	replace := func(seg []byte, outbound bool) chan bool {
+		done := make(chan bool, 1)
+		go func() { done <- tun.resetTCPSegment(parse(seg), outbound) }()
+		return done
+	}
+
+	// Inbound data from the VIP (an egress pod's server side): a RST to the
+	// client at the segment's sequence number, and one back to the VIP at
+	// the number the segment acknowledges.
+	done := replace(packet.GenerateTCP(vip, client, 1000, 2000, packet.TCPAck|packet.TCPPsh), false)
+	check("inbound data, onwards", parse(<-chtun.Inbound), vip, client, packet.TCPRst, 1000)
+	check("inbound data, back", readOutbound(), client, vip, packet.TCPRst, 2000)
+	if !<-done {
+		t.Fatal("inbound data segment not replaced")
+	}
+
+	// Outbound data towards the VIP: a RST to the VIP, and one back to the
+	// client.
+	done = replace(packet.GenerateTCP(client, vip, 3000, 1000, packet.TCPAck), true)
+	check("outbound data, back", parse(<-chtun.Inbound), vip, client, packet.TCPRst, 1000)
+	check("outbound data, onwards", readOutbound(), client, vip, packet.TCPRst, 3000)
+	if !<-done {
+		t.Fatal("outbound segment not replaced")
+	}
+
+	// A new connection arriving from the tailnet is refused to its sender.
+	done = replace(packet.GenerateTCP(client, vip, 500, 0, packet.TCPSyn), false)
+	got := readOutbound()
+	if _, ack, _ := got.TCPSeqAck(); got.Src != vip || got.Dst != client || got.TCPFlags != packet.TCPRst|packet.TCPAck || ack != 501 {
+		t.Errorf("SYN answered %v -> %v flags %v ack %d, want vip -> client RST|ACK ack 501", got.Src, got.Dst, got.TCPFlags, ack)
+	}
+	if !<-done {
+		t.Fatal("SYN not refused")
+	}
+
+	// RSTs pass through untouched.
+	if tun.resetTCPSegment(parse(packet.GenerateTCP(vip, client, 1, 0, packet.TCPRst)), false) {
+		t.Error("a RST was replaced")
 	}
 }

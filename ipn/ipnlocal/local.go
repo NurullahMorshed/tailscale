@@ -257,9 +257,13 @@ type LocalBackend struct {
 	health                   *health.Tracker     // always non-nil
 	polc                     policyclient.Client // always non-nil
 	metrics                  metrics
-	e                        wgengine.Engine // non-nil; TODO(bradfitz): remove; use sys
-	store                    ipn.StateStore  // non-nil; TODO(bradfitz): remove; use sys
-	dialer                   *tsdial.Dialer  // non-nil; TODO(bradfitz): remove; use sys
+	e                        wgengine.Engine     // non-nil; TODO(bradfitz): remove; use sys
+	vipFlows                 *vipFlowTable       // non-nil when TS_VIP_FLOW_PIN is set; see vipflow.go
+	vipDraining              atomic.Bool         // this node is a draining Tailscale Service host; see vipflow.go
+	vipServiceSet            string              // hash of the Services this node serves, published in Hostinfo.App; b.mu; see vipflow.go
+	stickyServiceIPs         map[netip.Addr]bool // with TS_SERVICE_IP_STICKY, every Service IP hosted so far; b.mu
+	store                    ipn.StateStore      // non-nil; TODO(bradfitz): remove; use sys
+	dialer                   *tsdial.Dialer      // non-nil; TODO(bradfitz): remove; use sys
 	pushDeviceToken          syncs.AtomicValue[string]
 	backendLogID             logid.PublicID // or zero value if logging not in use
 	unregisterSysPolicyWatch func()
@@ -633,6 +637,24 @@ func NewLocalBackend(logf logger.Logf, logID logid.PublicID, sys *tsd.System, lo
 	b.currentNodeAtomic.Store(nb)
 	nb.ready()
 
+	if vipFlowPinEnabled() {
+		b.vipFlows = newVIPFlowTable(b.logf, b.clock.Now)
+		if tunWrap, ok := b.sys.Tun.GetOK(); ok {
+			b.vipFlows.inject = tunWrap.InjectInboundCopy
+		}
+		b.vipFlows.ping = func(ctx context.Context, ip netip.Addr) error {
+			res, err := b.Ping(ctx, ip, tailcfg.PingTSMP, 0)
+			if err != nil {
+				return err
+			}
+			if res.Err != "" {
+				return errors.New(res.Err)
+			}
+			return nil
+		}
+		go b.vipFlows.run(ctx.Done())
+		b.logf("VIP flow pinning enabled (TS_VIP_FLOW_PIN)")
+	}
 	e.SetPeerByIPPacketFunc(b.lookupPeerByIP)
 	e.SetPeerConfigFunc(b.peerConfig)
 	e.SetPeerForIPFunc(b.PeerForIP)
@@ -2496,6 +2518,9 @@ func (b *LocalBackend) UpdateNetmapDelta(muts []netmap.NodeMutation) (handled bo
 	needsAuthReconfig := netmapDeltaNeedsAuthReconfig(cn, muts)
 
 	deltaRes, _ := cn.UpdateNetmapDelta(muts)
+	// Rebuild the VIP flow snapshot before the SyncDevicePeer calls below,
+	// so a peer whose VIP route moved is synced with its extra prefixes.
+	b.vipFlowsNetmapChanged()
 	if buildfeatures.HasDrive {
 		// Drive's lazy remotes-source caches its rebuild keyed by this
 		// generation, so any delta — peer add/remove, address change,
@@ -3459,7 +3484,9 @@ func (b *LocalBackend) updateFilterLocked(prefs ipn.PrefsView) {
 		if err := addServiceIPs(&localNetsB, netMap.SelfNode); err != nil {
 			b.logf("addServiceIPs: %v", err)
 		}
+		b.addStickyServiceIPsLocked(&localNetsB, netMap.SelfNode)
 	}
+	b.updateVIPServiceSetLocked(prefs)
 	if prefs.Valid() {
 		if buildfeatures.HasAdvertiseRoutes {
 			for _, r := range prefs.AdvertiseRoutes().All() {
@@ -5797,6 +5824,7 @@ func (b *LocalBackend) hostInfoWithServicesLocked() *tailcfg.Hostinfo {
 	c := len(hi.Services)
 	hi.Services = append(hi.Services[:c:c], peerAPIServices...)
 	hi.PushDeviceToken = b.pushDeviceToken.Load()
+	hi.App = vipMarkedApp(hi.App, b.vipServiceSet, b.vipDraining.Load())
 
 	// Compare the expected ports from peerAPIServices to the actual ports in hi.Services.
 	expectedPorts := extractPeerAPIPorts(peerAPIServices)
@@ -7376,6 +7404,7 @@ func (b *LocalBackend) setNetMapLocked(nm *netmap.NetworkMap) {
 		login = cmp.Or(profileFromView(nm.UserProfiles[nm.User()]).LoginName, "<missing-profile>")
 	}
 	discoChanged, routeChanged := b.currentNode().SetNetMap(nm)
+	b.vipFlowsNetmapChanged()
 	b.setDataPlanePeerRoutes()
 	if ms, ok := b.sys.MagicSock.GetOK(); ok {
 		if nm != nil {

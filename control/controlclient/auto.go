@@ -691,6 +691,17 @@ func (c *Auto) SetHostinfo(hi *tailcfg.Hostinfo) {
 	c.updateControl()
 }
 
+// ReconnectControl drops this node's connections to the control server; the
+// map poll reconnects at once. Control stores a Hostinfo sent as a lite update
+// (SetHostinfo) but passes the change on to peers only when the node reconnects
+// or something else it propagates changes: a map stream restarted over the same
+// connection is not enough. A node that needs peers to see a Hostinfo change
+// promptly calls this right after SetHostinfo. Control may treat the node as
+// briefly offline, which moves any Tailscale Service it is primary for.
+func (c *Auto) ReconnectControl() {
+	c.direct.CloseControlConns()
+}
+
 func (c *Auto) SetNetInfo(ni *tailcfg.NetInfo) {
 	if ni == nil {
 		panic("nil NetInfo")

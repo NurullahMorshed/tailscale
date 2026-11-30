@@ -436,6 +436,18 @@ func (c *Direct) Close() error {
 	return nil
 }
 
+// CloseControlConns closes the connections to the control
+// server without closing the client; requests in flight fail and are retried
+// over a new connection.
+func (c *Direct) CloseControlConns() {
+	c.mu.Lock()
+	nc := c.noiseClient
+	c.mu.Unlock()
+	if nc != nil {
+		nc.CloseConns()
+	}
+}
+
 // SetHostinfo clones the provided Hostinfo and remembers it for the
 // next update. It reports whether the Hostinfo has changed.
 func (c *Direct) SetHostinfo(hi *tailcfg.Hostinfo) bool {
